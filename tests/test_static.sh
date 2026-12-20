@@ -1,0 +1,287 @@
+#!/bin/bash
+# Non-destructive static, template, config-security, and CLI test suite.
+# Runs on macOS without sudo and NEVER modifies live PF rules or system files.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(/usr/bin/dirname "$0")/.." && pwd)"
+KS_BIN="${ROOT_DIR}/bin/claude-killswitch"
+GATE_BIN="${ROOT_DIR}/bin/claude-gate"
+TMPL="${ROOT_DIR}/config/claude-killswitch.pf.conf.tmpl"
+PLIST_TMPL="${ROOT_DIR}/config/local.claude-killswitch.plist.tmpl"
+EXAMPLE_CONF="${ROOT_DIR}/config/claude-killswitch.conf.example"
+
+PASS=0
+FAIL=0
+
+ok() {
+    echo "  [PASS] $*"
+    PASS=$((PASS + 1))
+}
+
+bad() {
+    echo "  [FAIL] $*" >&2
+    FAIL=$((FAIL + 1))
+}
+
+TMP="$(/usr/bin/mktemp -d)"
+trap '/bin/rm -rf "$TMP"' EXIT
+
+echo "=== 1. Shell Syntax (macOS /bin/bash -n), Plist Lint & ShellCheck ==="
+for script in \
+    "$KS_BIN" \
+    "$GATE_BIN" \
+    "${ROOT_DIR}/install.sh" \
+    "${ROOT_DIR}/uninstall.sh" \
+    "${ROOT_DIR}/tests/test_static.sh"; do
+    if /bin/bash -n "$script"; then
+        ok "bash -n $(basename "$script")"
+    else
+        bad "bash -n $(basename "$script")"
+    fi
+done
+
+if /usr/bin/plutil -lint "$PLIST_TMPL" >/dev/null 2>&1; then
+    ok "plutil -lint local.claude-killswitch.plist.tmpl"
+else
+    bad "plutil -lint local.claude-killswitch.plist.tmpl"
+fi
+
+# Compile-check every embedded Python heredoc and -c snippet across all shell scripts
+if /usr/bin/python3 - "${KS_BIN}" "${GATE_BIN}" "${ROOT_DIR}/install.sh" "${ROOT_DIR}/uninstall.sh" <<'PY'
+import ast, re, sys
+total = 0
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    for m in re.finditer(r"<<'PY'\n(.*?)\nPY\b", text, re.S):
+        total += 1
+        ast.parse(m.group(1), filename=f"{path}:heredoc#{total}")
+    for m in re.finditer(r"python3\s+-c\s+'\n?(.*?)\n?'", text, re.S):
+        total += 1
+        ast.parse(m.group(1), filename=f"{path}:dash_c#{total}")
+if total < 15:
+    raise SystemExit(f"Expected >=15 embedded Python snippets, found {total}")
+PY
+then
+    ok "ast.parse verified all embedded Python snippets in claude-killswitch & install.sh"
+else
+    bad "Embedded Python syntax check failed"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+    if shellcheck -S warning "$KS_BIN" "$GATE_BIN" "${ROOT_DIR}/install.sh" "${ROOT_DIR}/uninstall.sh" "${ROOT_DIR}/tests/test_static.sh"; then
+        ok "shellcheck -S warning (all scripts)"
+    else
+        bad "shellcheck found warnings/errors"
+    fi
+else
+    echo "  [INFO] shellcheck not installed locally; skipped (enforced in GitHub Actions CI)"
+fi
+
+echo "=== 2. PF Anchor Rendering & Real pfctl -nf Validation ==="
+if "$KS_BIN" render-anchor --template "$TMPL" --config "$EXAMPLE_CONF" --output "$TMP/default.pf" \
+    && /sbin/pfctl -nf "$TMP/default.pf" 2>/dev/null; then
+    compiled="$(/sbin/pfctl -nvf "$TMP/default.pf" 2>/dev/null || true)"
+    rules_count="$(printf '%s\n' "$compiled" | /usr/bin/grep -c '^block ' || true)"
+    pass_count="$(printf '%s\n' "$compiled" | /usr/bin/grep -c '^pass ' || true)"
+    if [[ "$rules_count" -eq 19 && "$pass_count" -eq 0 ]] \
+        && /usr/bin/grep -q '100.64.0.0/10' "$TMP/default.pf" \
+        && printf '%s\n' "$compiled" | /usr/bin/grep -q '^block .*user >= 1' \
+        && ! printf '%s\n' "$compiled" | /usr/bin/grep -q '^block .*user != 0'; then
+        ok "Default anchor renders 19 pure-deny rules (0 pass, Tailnet enabled, user >= 1)"
+    else
+        bad "Default anchor unexpected rule counts/content (block=$rules_count pass=$pass_count)"
+    fi
+else
+    bad "Default anchor render or pfctl -nf failed"
+fi
+
+/usr/bin/python3 - "$TMP/custom.conf" <<'PY'
+import sys
+content = (
+    'TUN_IF="utun1500"\r\n'
+    "ALLOW_TAILNET='0'\r\n"
+    'EXTRA_BLOCK_V4=203.0.113.0/24, 198.51.100.42/32\r\n'
+    'EXTRA_BLOCK_V6=2001:db8:abcd::/48\r\n'
+    'CLAUDE_GROUP="Claude"\r\n'
+    'ALLOWED_CLAUDE_NODES="res-1,res-2"\r\n'
+    'FORBIDDEN_EGRESS_IPS="198.51.100.10,203.0.113.20"\r\n'
+    'EXPECTED_CLAUDE_LOC=US\r\n'
+    'VERIFY_ANTHROPIC_TRACE=never\r\n'
+    'MIHOMO_API="http://127.0.0.1:9097"\r\n'
+)
+with open(sys.argv[1], "wb") as f:
+    f.write(content.encode("utf-8"))
+PY
+
+if "$KS_BIN" render-anchor --template "$TMPL" --config "$TMP/custom.conf" --output "$TMP/custom.pf" \
+    && /sbin/pfctl -nf "$TMP/custom.pf" 2>/dev/null; then
+    if /usr/bin/grep -q 'tun_if = "utun1500"' "$TMP/custom.pf" \
+        && ! /usr/bin/grep -q '100.64.0.0/10' "$TMP/custom.pf" \
+        && /usr/bin/grep -q '203.0.113.0/24' "$TMP/custom.pf" \
+        && /usr/bin/grep -q '198.51.100.42/32' "$TMP/custom.pf" \
+        && /usr/bin/grep -q '2001:db8:abcd::/48' "$TMP/custom.pf"; then
+        ok "Custom CRLF/quoted config renders cleanly with ALLOW_TAILNET=0 & extra CIDRs"
+    else
+        bad "Custom rendered anchor missing expected entries or leaked Tailnet"
+    fi
+else
+    bad "Custom anchor render or pfctl -nf failed"
+fi
+
+echo "=== 3. Config Parser Security Negative Tests ==="
+expect_reject() {
+    local label="$1" body="$2" safe_name f
+    safe_name="$(printf '%s' "$label" | /usr/bin/tr -cd 'A-Za-z0-9')"
+    f="${TMP}/bad_${safe_name}.conf"
+    printf '%s\n' "$body" > "$f"
+    if "$KS_BIN" render-anchor --template "$TMPL" --config "$f" --output "$TMP/should_not_exist.pf" >/dev/null 2>&1; then
+        bad "Expected rejection for: $label"
+    else
+        ok "Rejected unsafe/invalid config: $label"
+    fi
+}
+
+PWN_MARKER="$TMP/pwned"
+expect_reject "command substitution in TUN_IF" "TUN_IF=\$(touch $PWN_MARKER)"
+if [[ -e "$PWN_MARKER" ]]; then
+    bad "CRITICAL: shell command executed while parsing config!"
+else
+    ok "Confirmed zero shell command execution during config parse"
+fi
+
+expect_reject "invalid TUN_IF name" "TUN_IF=en0"
+expect_reject "unknown config key" "TUN_IF=utun1024
+EVIL_KEY=1"
+expect_reject "duplicate config key" "TUN_IF=utun1024
+TUN_IF=utun1500"
+expect_reject "invalid ALLOW_TAILNET" "TUN_IF=utun1024
+ALLOW_TAILNET=yes"
+expect_reject "IPv6 in EXTRA_BLOCK_V4" "TUN_IF=utun1024
+EXTRA_BLOCK_V4=2001:db8::/32"
+expect_reject "PF injection in EXTRA_BLOCK_V4" "TUN_IF=utun1024
+EXTRA_BLOCK_V4=1.2.3.4/32 } ; pass out all ; {"
+expect_reject "non-loopback MIHOMO_API" "TUN_IF=utun1024
+MIHOMO_API=http://198.51.100.5:9090"
+expect_reject "invalid EXPECTED_CLAUDE_LOC" "TUN_IF=utun1024
+EXPECTED_CLAUDE_LOC=USA"
+
+/bin/ln -sf "$EXAMPLE_CONF" "$TMP/symlink.conf"
+if "$KS_BIN" render-anchor --template "$TMPL" --config "$TMP/symlink.conf" --output "$TMP/sym.pf" >/dev/null 2>&1; then
+    bad "Expected symlinked config rejection"
+else
+    ok "Rejected symlinked config file"
+fi
+
+echo "=== 4. Unit Regression Tests (Empty Anchor Pipefail, Perm Regex, Parent Regex, Token String Compare) ==="
+# 4a. Regression test for empty-anchor grep exit 1 under `set -euo pipefail`
+if /bin/bash -c 'set -euo pipefail; rem="$(printf "" | /usr/bin/grep -cE "^(block|pass) " || true)"; [[ "${rem:-0}" -eq 0 ]]'; then
+    ok "Empty-anchor rule count safely returns 0 under set -euo pipefail"
+else
+    bad "Empty-anchor rule count aborted under set -euo pipefail"
+fi
+
+# 4b. Parent anchor regex must match `anchor "com.apple/*"` and NOT `scrub-anchor "com.apple/*"`
+if printf 'scrub-anchor "com.apple/*"\n' | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'; then
+    bad "Parent anchor regex false-matched scrub-anchor"
+elif printf 'scrub-anchor "com.apple/*"\nanchor "com.apple/*"\n' | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'; then
+    ok "Parent anchor regex matches anchor \"com.apple/*\" and ignores scrub-anchor"
+else
+    bad "Parent anchor regex failed to match valid anchor line"
+fi
+
+# 4c. Permission regex unit tests (writable and secret-accessible bits)
+if /bin/bash -c '
+    set -euo pipefail
+    is_w() { [[ "$1" =~ [2367].$ || "$1" =~ [2367]$ ]]; }
+    is_a() { ! [[ "$1" =~ ^[0-7]00$ ]]; }
+    for m in 600 400 644 755 1755 0; do ! is_w "$m" || exit 1; done
+    for m in 664 620 602 666 775 1777 60 6; do is_w "$m" || exit 1; done
+    for m in 600 400; do ! is_a "$m" || exit 1; done
+    for m in 640 604 644 664 755; do is_a "$m" || exit 1; done
+'; then
+    ok "Permission-bit regex checks verified across safe & unsafe modes"
+else
+    bad "Permission-bit regex unit test failed"
+fi
+
+# 4d. 64-bit PF token forced string comparison in awk (exceeds IEEE-754 double precision)
+if printf '  101  18446744073709551614\n' | /usr/bin/awk -v t="18446744073709551615" '("" $2) == ("" t) { f=1 } END { exit !f }'; then
+    bad "awk token comparison collided on distinct 64-bit integers"
+elif printf '  101  18446744073709551615\n' | /usr/bin/awk -v t="18446744073709551615" '("" $2) == ("" t) { f=1 } END { exit !f }'; then
+    ok "awk forced string token comparison preserves full 64-bit precision"
+else
+    bad "awk forced string token comparison failed on exact match"
+fi
+
+echo "=== 5. Read-Only CLI, claude-gate & Example Artifact Checks ==="
+if "$KS_BIN" --help >/dev/null && "$KS_BIN" version | /usr/bin/grep -q '^claude-killswitch v'; then
+    ok "claude-killswitch --help and version"
+else
+    bad "claude-killswitch --help or version failed"
+fi
+
+if "$KS_BIN" detect >/dev/null; then
+    ok "claude-killswitch detect runs without sudo"
+else
+    bad "claude-killswitch detect failed"
+fi
+
+# Non-root audit exercises all 4 sections including embedded Python Mihomo/socket scripts
+if audit_out="$("$KS_BIN" audit 2>&1)" \
+    && printf '%s\n' "$audit_out" | /usr/bin/grep -q '=== 4\. System DNS & Resolver Check ==='; then
+    ok "claude-killswitch audit completes all 4 sections without sudo"
+else
+    bad "claude-killswitch audit failed or aborted early"
+fi
+
+# Verify render-anchor rejects missing option values cleanly
+if "$KS_BIN" render-anchor --template >/dev/null 2>&1; then
+    bad "render-anchor accepted missing --template value"
+else
+    ok "render-anchor rejects missing option value cleanly"
+fi
+
+if "$GATE_BIN" --help >/dev/null; then
+    ok "claude-gate --help"
+else
+    bad "claude-gate --help failed"
+fi
+
+if CLAUDE_GATE_MAX_AGE=notanumber "$GATE_BIN" check >/dev/null 2>&1; then
+    bad "claude-gate accepted non-integer CLAUDE_GATE_MAX_AGE"
+else
+    ok "claude-gate rejects invalid CLAUDE_GATE_MAX_AGE"
+fi
+
+if CLAUDE_GATE_WAIT_SECS=bad "$GATE_BIN" check >/dev/null 2>&1; then
+    bad "claude-gate accepted non-integer CLAUDE_GATE_WAIT_SECS"
+else
+    ok "claude-gate rejects invalid CLAUDE_GATE_WAIT_SECS"
+fi
+
+if /usr/bin/python3 -m json.tool "${ROOT_DIR}/examples/sing-box-server-guard.json" >/dev/null 2>&1; then
+    ok "examples/sing-box-server-guard.json valid JSON"
+else
+    bad "examples/sing-box-server-guard.json invalid JSON"
+fi
+
+if command -v node >/dev/null 2>&1; then
+    if node --check "${ROOT_DIR}/examples/clash-override.js" >/dev/null 2>&1; then
+        ok "examples/clash-override.js valid JS syntax"
+    else
+        bad "examples/clash-override.js invalid JS syntax"
+    fi
+else
+    echo "  [INFO] node not installed; skipped JS syntax check"
+fi
+
+echo "=== 6. Installer & Uninstaller Help Flags ==="
+if "${ROOT_DIR}/install.sh" --help >/dev/null && "${ROOT_DIR}/uninstall.sh" --help >/dev/null; then
+    ok "install.sh --help and uninstall.sh --help"
+else
+    bad "install.sh or uninstall.sh --help failed"
+fi
+
+echo ""
+echo "Summary: ${PASS} passed, ${FAIL} failed"
+[[ "$FAIL" -eq 0 ]]

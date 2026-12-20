@@ -1,0 +1,25 @@
+{
+  "_comment": "Generic sing-box server-side route rule example. Place BEFORE your final outbound rule on all non-residential datacenter inbounds so misrouted client traffic toward Anthropic is hard-rejected at the server instead of leaking a datacenter IP. Do NOT include shared third-party telemetry (e.g. statsig, sentry, datadog) here or non-Claude apps on datacenter nodes will break.",
+  "route": {
+    "rules": [
+      {
+        "inbound": [
+          "datacenter-inbound-anytls",
+          "datacenter-inbound-vless"
+        ],
+        "domain_suffix": [
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "claudeusercontent.com"
+        ],
+        "ip_cidr": [
+          "160.79.104.0/21",
+          "153.61.224.0/22",
+          "2607:6bc0::/32"
+        ],
+        "action": "reject"
+      }
+    ]
+  }
+}

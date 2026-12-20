@@ -1,0 +1,156 @@
+#!/bin/bash
+# claude-gate — Advisory boot-gate & CLI launcher for Claude on macOS
+#
+# Refuses to launch Claude Desktop or Claude Code CLI unless:
+#   1. /var/run/claude-killswitch.armed exists, is not a symlink, is owned by root (uid=0),
+#      and was refreshed within CLAUDE_GATE_MAX_AGE seconds (default: 30s);
+#   2. The armed marker's tun_if matches the installed PF anchor's pinned TUN interface; AND
+#   3. That TUN interface is currently UP and RUNNING.
+#
+# Note: Kernel PF (com.apple/050.ClaudeKillSwitch) is the hard fail-closed boundary.
+# This wrapper eliminates boot-order races for wrapped/scheduled launches. Remove
+# Claude.app from macOS Login Items so startup launches pass through `claude-gate`.
+set -euo pipefail
+ORIG_PATH="${PATH:-}"
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+INSTALL_DIR="/Library/PrivilegedHelperTools/claude-killswitch"
+ARMED_FILE="/var/run/claude-killswitch.armed"
+ANCHOR_FILE="/etc/pf.anchors/local.claude-killswitch"
+MAX_AGE_SECS="${CLAUDE_GATE_MAX_AGE:-30}"
+WAIT_SECS="${CLAUDE_GATE_WAIT_SECS:-30}"
+
+if ! [[ "$MAX_AGE_SECS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: CLAUDE_GATE_MAX_AGE must be a non-negative integer" >&2
+    exit 2
+fi
+if ! [[ "$WAIT_SECS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: CLAUDE_GATE_WAIT_SECS must be a non-negative integer" >&2
+    exit 2
+fi
+
+resolve_tun_if() {
+    if [[ -f "$ANCHOR_FILE" && ! -L "$ANCHOR_FILE" ]]; then
+        local iface
+        iface="$(/usr/bin/awk -F'"' '/^tun_if[[:space:]]*=/{print $2; exit}' "$ANCHOR_FILE" 2>/dev/null || true)"
+        if [[ "$iface" =~ ^utun[0-9]+$ ]]; then
+            printf '%s\n' "$iface"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+is_ready() {
+    [[ -f "$ARMED_FILE" && ! -L "$ARMED_FILE" ]] || return 1
+
+    local owner mtime now age tun_if
+    owner="$(/usr/bin/stat -f '%u' "$ARMED_FILE" 2>/dev/null || echo -1)"
+    [[ "$owner" == "0" ]] || return 1
+
+    mtime="$(/usr/bin/stat -f '%m' "$ARMED_FILE" 2>/dev/null || echo 0)"
+    now="$(/bin/date '+%s')"
+    age=$((now - mtime))
+    (( age >= 0 && age <= MAX_AGE_SECS )) || return 1
+
+    tun_if="$(resolve_tun_if)" || return 1
+    /usr/bin/grep -Fq "\"tun_if\":\"${tun_if}\"" "$ARMED_FILE" || return 1
+    /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>' || return 1
+    return 0
+}
+
+wait_ready() {
+    local deadline=$((SECONDS + WAIT_SECS))
+    while ! is_ready; do
+        if (( SECONDS >= deadline )); then
+            local tun_label
+            tun_label="$(resolve_tun_if 2>/dev/null || echo 'unset-tun')"
+            echo "BLOCKED: Claude Kill Switch not freshly armed ($ARMED_FILE) or $tun_label not UP,RUNNING after ${WAIT_SECS}s." >&2
+            echo "Hint: run 'sudo ${INSTALL_DIR}/claude-killswitch status' to inspect." >&2
+            exit 1
+        fi
+        /bin/sleep 1
+    done
+}
+
+find_claude_bin() {
+    if [[ -n "${CLAUDE_BIN:-}" ]]; then
+        [[ -x "$CLAUDE_BIN" ]] && { printf '%s\n' "$CLAUDE_BIN"; return 0; }
+        echo "ERROR: CLAUDE_BIN is set to '$CLAUDE_BIN' but is not executable" >&2
+        return 1
+    fi
+    local cand
+    # First search caller's original PATH (covers Homebrew, fnm, nvm, volta, npm global, etc.)
+    if [[ -n "$ORIG_PATH" ]]; then
+        cand="$(PATH="$ORIG_PATH" command -v claude 2>/dev/null || true)"
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    fi
+    # Fallback to common fixed install locations (when launched from LaunchAgent/Finder with minimal PATH)
+    for cand in \
+        "${HOME}/.local/bin/claude" \
+        "/opt/homebrew/bin/claude" \
+        "/usr/local/bin/claude"; do
+        if [[ -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    echo "ERROR: claude CLI binary not found. Set CLAUDE_BIN=/path/to/claude." >&2
+    return 1
+}
+
+usage() {
+    /bin/cat <<'EOF'
+claude-gate — Boot-gate & CLI launcher for claude-killswitch
+
+Usage:
+  claude-gate desktop            Wait for Kill Switch + TUN readiness, then open Claude.app
+  claude-gate cli [args...]      Verify readiness (fail-closed immediately), then exec claude CLI
+  claude-gate check              Exit 0 if ready, 1 otherwise
+
+Environment variables:
+  CLAUDE_BIN                     Explicit path to the `claude` CLI binary
+  CLAUDE_GATE_MAX_AGE            Max acceptable armed marker age in seconds (default: 30)
+  CLAUDE_GATE_WAIT_SECS          Max seconds `desktop` waits for readiness (default: 30)
+EOF
+}
+
+case "${1:-desktop}" in
+    desktop)
+        wait_ready
+        exec /usr/bin/open -a "Claude"
+        ;;
+    cli)
+        shift
+        if ! is_ready; then
+            tun_label="$(resolve_tun_if 2>/dev/null || echo 'unset-tun')"
+            echo "BLOCKED: Claude Kill Switch not freshly armed ($ARMED_FILE) or $tun_label not UP,RUNNING. Refusing to start claude CLI." >&2
+            exit 1
+        fi
+        claude_bin="$(find_claude_bin)" || exit 1
+        # Restore caller PATH so Node/fnm/nvm/Homebrew wrappers and CLI child tools resolve normally
+        if [[ -n "$ORIG_PATH" ]]; then
+            export PATH="$ORIG_PATH"
+        fi
+        exec "$claude_bin" "$@"
+        ;;
+    check)
+        if is_ready; then
+            echo "READY: root-owned fresh armed marker + $(resolve_tun_if) UP,RUNNING"
+            exit 0
+        else
+            echo "NOT_READY: run 'sudo ${INSTALL_DIR}/claude-killswitch status'" >&2
+            exit 1
+        fi
+        ;;
+    help|--help|-h)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

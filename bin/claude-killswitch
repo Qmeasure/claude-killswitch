@@ -1,0 +1,1774 @@
+#!/bin/bash
+# claude-killswitch — macOS XNU PF Kill Switch Controller, Watchdog & Zero-Downtime Verifier
+# Installed to /Library/PrivilegedHelperTools/claude-killswitch/claude-killswitch (root:wheel 0755)
+#
+# Compatible with macOS system /bin/bash (3.2+) and /usr/bin/python3 (Xcode CLT).
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+VERSION="1.0.0"
+ANCHOR_NAME="com.apple/050.ClaudeKillSwitch"
+SUB_ANCHOR="${ANCHOR_NAME#*/}"
+# XNU pflog truncates subrulenam to 15 chars (PFLOG_RULESET_NAME_SIZE - 1).
+SUB_ANCHOR_LOG_PREFIX="${SUB_ANCHOR:0:15}"
+
+INSTALL_DIR="/Library/PrivilegedHelperTools/claude-killswitch"
+TEMPLATE_FILE="${INSTALL_DIR}/claude-killswitch.pf.conf.tmpl"
+CONFIG_FILE="/etc/claude-killswitch.conf"
+ANCHOR_FILE="/etc/pf.anchors/local.claude-killswitch"
+RUN_DIR="/var/run"
+LOCK_DIR="${RUN_DIR}/claude-killswitch.lock"
+TEST_LOCK_DIR="${RUN_DIR}/claude-killswitch-test.lock"
+TOKEN_FILE="${RUN_DIR}/claude-killswitch.token"
+ARMED_FILE="${RUN_DIR}/claude-killswitch.armed"
+DISABLED_FILE="/var/db/claude-killswitch.disabled"
+LOG_DIR="/Library/Logs/claude-killswitch"
+DAEMON_LOG="${LOG_DIR}/daemon.log"
+PFCTL="/sbin/pfctl"
+
+# Single source of truth for default Anthropic AS399358 + Statsig CIDRs
+DEFAULT_ANTHROPIC_V4="160.79.104.0/21,153.61.224.0/22,34.128.128.0/24"
+DEFAULT_ANTHROPIC_V6="2607:6bc0::/32"
+
+# Default configuration values (overridden strictly by CONFIG_FILE)
+CFG_TUN_IF=""
+CFG_ALLOW_TAILNET="1"
+CFG_EXTRA_BLOCK_V4=""
+CFG_EXTRA_BLOCK_V6=""
+CFG_FAIL_CLOSED_KILL="0"
+CFG_CLAUDE_GROUP=""
+CFG_ALLOWED_CLAUDE_NODES=""
+CFG_FORBIDDEN_EGRESS_IPS=""
+CFG_PROXY_SERVER_IPS=""
+CFG_EXPECTED_CLAUDE_LOC=""
+CFG_VERIFY_ANTHROPIC_TRACE="auto"
+CFG_MIHOMO_API=""
+CFG_MIHOMO_SECRET=""
+CFG_PROXY_TEST_URL="https://1.1.1.1/cdn-cgi/trace"
+CFG_DIRECT_TEST_URL="https://www.apple.com/library/test/success.html"
+
+# Global state for traps (must be global for macOS Bash 3.2 compatibility)
+ACTIVE_LOCK_DIR=""
+KS_RELOAD_TMP=""
+KS_TCPDUMP_PID=""
+KS_PFLOG_TMP=""
+KS_PFLOG_ERR=""
+
+log() {
+    printf '[%s] %s\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+die() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+need_root() {
+    if [[ "$(/usr/bin/id -u)" -ne 0 ]]; then
+        die "This command requires root (use sudo)."
+    fi
+}
+
+trim_ws() {
+    printf '%s' "$1" | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+strip_matching_quotes() {
+    local val="$1"
+    local len="${#val}"
+    if [[ "$len" -ge 2 ]]; then
+        local first="${val:0:1}"
+        local last="${val:$((len - 1)):1}"
+        if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
+            val="${val:1:$((len - 2))}"
+        fi
+    fi
+    printf '%s' "$val"
+}
+
+escape_ere() {
+    printf '%s' "$1" | /usr/bin/sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+# Check octal permission string (e.g. 600, 644, 755) for group/world write bits.
+perm_is_group_or_world_writable() {
+    local perm="$1"
+    [[ "$perm" =~ [2367].$ || "$perm" =~ [2367]$ ]]
+}
+
+# Check octal permission string for any group/world read/write/exec bits.
+perm_is_group_or_world_accessible() {
+    local perm="$1"
+    ! [[ "$perm" =~ ^[0-7]00$ ]]
+}
+
+# Strictly parse KEY=VALUE config without ever sourcing it in a shell.
+# Optional 2nd arg "1" enforces root ownership and non-writable permission checks.
+load_config() {
+    local cfg_path="${1:-$CONFIG_FILE}"
+    local require_root_owned="${2:-0}"
+
+    if [[ ! -e "$cfg_path" ]]; then
+        return 1
+    fi
+    if [[ -L "$cfg_path" || ! -f "$cfg_path" ]]; then
+        die "Refusing non-regular or symlinked config file: $cfg_path"
+    fi
+    local perm=""
+    if [[ "$require_root_owned" == "1" ]]; then
+        local owner
+        owner="$(/usr/bin/stat -f '%u' "$cfg_path" 2>/dev/null || echo -1)"
+        perm="$(/usr/bin/stat -f '%Lp' "$cfg_path" 2>/dev/null || echo 777)"
+        [[ "$owner" == "0" ]] || die "Config file $cfg_path must be owned by root (uid=0, got uid=$owner)"
+        if perm_is_group_or_world_writable "$perm"; then
+            die "Config file $cfg_path must not be group/world-writable (mode=$perm)"
+        fi
+    fi
+
+    local raw_line line key val line_no=0 seen_keys="|"
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line_no=$((line_no + 1))
+        line="${raw_line%$'\r'}"
+        line="$(trim_ws "$line")"
+        [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+        case "$line" in
+            *=*)
+                key="$(trim_ws "${line%%=*}")"
+                val="$(trim_ws "${line#*=}")"
+                val="$(strip_matching_quotes "$val")"
+                ;;
+            *)
+                die "Invalid syntax in $cfg_path line $line_no (expected KEY=VALUE)"
+                ;;
+        esac
+        case "$seen_keys" in
+            *"|${key}|"*)
+                die "Duplicate config key in $cfg_path line $line_no: $key"
+                ;;
+            *)
+                seen_keys="${seen_keys}${key}|"
+                ;;
+        esac
+        case "$key" in
+            TUN_IF)                 CFG_TUN_IF="$val" ;;
+            ALLOW_TAILNET)          CFG_ALLOW_TAILNET="$val" ;;
+            EXTRA_BLOCK_V4)         CFG_EXTRA_BLOCK_V4="$val" ;;
+            EXTRA_BLOCK_V6)         CFG_EXTRA_BLOCK_V6="$val" ;;
+            FAIL_CLOSED_KILL)       CFG_FAIL_CLOSED_KILL="$val" ;;
+            CLAUDE_GROUP)           CFG_CLAUDE_GROUP="$val" ;;
+            ALLOWED_CLAUDE_NODES)   CFG_ALLOWED_CLAUDE_NODES="$val" ;;
+            FORBIDDEN_EGRESS_IPS)   CFG_FORBIDDEN_EGRESS_IPS="$val" ;;
+            PROXY_SERVER_IPS)       CFG_PROXY_SERVER_IPS="$val" ;;
+            EXPECTED_CLAUDE_LOC)    CFG_EXPECTED_CLAUDE_LOC="$val" ;;
+            VERIFY_ANTHROPIC_TRACE) CFG_VERIFY_ANTHROPIC_TRACE="$val" ;;
+            MIHOMO_API)             CFG_MIHOMO_API="$val" ;;
+            MIHOMO_SECRET)          CFG_MIHOMO_SECRET="$val" ;;
+            PROXY_TEST_URL)         CFG_PROXY_TEST_URL="$val" ;;
+            DIRECT_TEST_URL)        CFG_DIRECT_TEST_URL="$val" ;;
+            *)
+                die "Unknown config key in $cfg_path line $line_no: $key"
+                ;;
+        esac
+    done < "$cfg_path"
+
+    if [[ "$require_root_owned" == "1" && -n "$CFG_MIHOMO_SECRET" ]] && perm_is_group_or_world_accessible "$perm"; then
+        die "Config file $cfg_path contains MIHOMO_SECRET but has mode $perm (must be 0600 root:wheel)"
+    fi
+
+    validate_config "$cfg_path"
+    return 0
+}
+
+# Soft config loader for diagnostic commands (`arm`, `status`, `audit`):
+# warns instead of aborting if CONFIG_FILE has an un-reloaded edit error.
+load_config_soft() {
+    local cfg_path="${1:-$CONFIG_FILE}"
+    local require_root_owned="${2:-0}"
+    [[ -e "$cfg_path" ]] || return 0
+    if [[ "$require_root_owned" == "0" && ! -r "$cfg_path" ]]; then
+        return 0
+    fi
+    if ! ( load_config "$cfg_path" "$require_root_owned" ) >/dev/null 2>&1; then
+        log "WARN: $cfg_path failed validation; continuing with installed anchor and defaults" >&2
+        return 0
+    fi
+    load_config "$cfg_path" "$require_root_owned"
+}
+
+validate_ip_or_cidr_list() {
+    local list="$1" mode="$2" family="$3" label="$4"
+    [[ -z "$list" ]] && return 0
+    /usr/bin/python3 - "$list" "$mode" "$family" "$label" <<'PY'
+import ipaddress, sys
+raw, mode, family, label = sys.argv[1:5]
+for item in raw.split(","):
+    tok = item.strip()
+    if not tok:
+        continue
+    try:
+        obj = ipaddress.ip_network(tok, strict=False) if mode == "cidr" else ipaddress.ip_address(tok)
+    except ValueError:
+        sys.stderr.write(f"Invalid {label} entry: {tok}\n")
+        sys.exit(1)
+    if family == "v4" and obj.version != 4:
+        sys.stderr.write(f"{label} expects IPv4 only, got: {tok}\n")
+        sys.exit(1)
+    if family == "v6" and obj.version != 6:
+        sys.stderr.write(f"{label} expects IPv6 only, got: {tok}\n")
+        sys.exit(1)
+PY
+}
+
+validate_config() {
+    local cfg_path="${1:-$CONFIG_FILE}"
+    if [[ -n "$CFG_TUN_IF" ]] && ! [[ "$CFG_TUN_IF" =~ ^utun[0-9]+$ ]]; then
+        die "Invalid TUN_IF in $cfg_path: '$CFG_TUN_IF' (expected ^utun[0-9]+$)"
+    fi
+    case "$CFG_ALLOW_TAILNET" in
+        0|1) ;;
+        *) die "Invalid ALLOW_TAILNET in $cfg_path: '$CFG_ALLOW_TAILNET' (expected 0 or 1)" ;;
+    esac
+    case "$CFG_FAIL_CLOSED_KILL" in
+        0|1) ;;
+        *) die "Invalid FAIL_CLOSED_KILL in $cfg_path: '$CFG_FAIL_CLOSED_KILL' (expected 0 or 1)" ;;
+    esac
+    case "$CFG_VERIFY_ANTHROPIC_TRACE" in
+        auto|always|never) ;;
+        *) die "Invalid VERIFY_ANTHROPIC_TRACE in $cfg_path: '$CFG_VERIFY_ANTHROPIC_TRACE' (expected auto|always|never)" ;;
+    esac
+    if [[ -n "$CFG_EXPECTED_CLAUDE_LOC" ]] && ! [[ "$CFG_EXPECTED_CLAUDE_LOC" =~ ^[A-Z]{2}$ ]]; then
+        die "Invalid EXPECTED_CLAUDE_LOC in $cfg_path: '$CFG_EXPECTED_CLAUDE_LOC' (expected 2-letter uppercase ISO code, e.g. US)"
+    fi
+    validate_ip_or_cidr_list "$CFG_EXTRA_BLOCK_V4" "cidr" "v4" "EXTRA_BLOCK_V4" || die "Validation failed for $cfg_path"
+    validate_ip_or_cidr_list "$CFG_EXTRA_BLOCK_V6" "cidr" "v6" "EXTRA_BLOCK_V6" || die "Validation failed for $cfg_path"
+    validate_ip_or_cidr_list "$CFG_FORBIDDEN_EGRESS_IPS" "ip" "any" "FORBIDDEN_EGRESS_IPS" || die "Validation failed for $cfg_path"
+    validate_ip_or_cidr_list "$CFG_PROXY_SERVER_IPS" "ip" "any" "PROXY_SERVER_IPS" || die "Validation failed for $cfg_path"
+    if [[ -n "$CFG_MIHOMO_API" ]]; then
+        if [[ "${CFG_MIHOMO_API:0:1}" != "/" ]] && ! [[ "$CFG_MIHOMO_API" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
+            die "Invalid MIHOMO_API in $cfg_path: must be a local unix socket path or loopback http(s)://127.0.0.1:<port>"
+        fi
+    fi
+    if ! [[ "$CFG_PROXY_TEST_URL" =~ ^https?://[A-Za-z0-9._:/?%\&=#-]+$ ]]; then
+        die "Invalid PROXY_TEST_URL in $cfg_path"
+    fi
+    if ! [[ "$CFG_DIRECT_TEST_URL" =~ ^https?://[A-Za-z0-9._:/?%\&=#-]+$ ]]; then
+        die "Invalid DIRECT_TEST_URL in $cfg_path"
+    fi
+}
+
+render_anchor_to_file() {
+    local tmpl="$1" out="$2"
+    [[ -f "$tmpl" && ! -L "$tmpl" ]] || die "PF template not found or symlinked: $tmpl"
+    [[ "$CFG_TUN_IF" =~ ^utun[0-9]+$ ]] || die "TUN_IF must be set to a valid utun<N> interface before rendering anchor"
+
+    /usr/bin/python3 - "$tmpl" "$out" "$CFG_TUN_IF" "$CFG_ALLOW_TAILNET" \
+        "$DEFAULT_ANTHROPIC_V4" "$DEFAULT_ANTHROPIC_V6" "$CFG_EXTRA_BLOCK_V4" "$CFG_EXTRA_BLOCK_V6" <<'PY'
+import ipaddress, sys
+
+tmpl_path, out_path, tun_if, allow_tailnet, def_v4, def_v6, extra_v4_raw, extra_v6_raw = sys.argv[1:9]
+
+local_v4 = [
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32",
+]
+local_v6 = ["::1/128", "fe80::/10", "fc00::/7", "ff00::/8"]
+
+if allow_tailnet == "1":
+    local_v4.insert(5, "100.64.0.0/10")
+    local_v6.insert(3, "fd7a:115c:a1e0::/48")
+
+anth_v4 = [x.strip() for x in def_v4.split(",") if x.strip()]
+anth_v6 = [x.strip() for x in def_v6.split(",") if x.strip()]
+
+for raw, target, ver in ((extra_v4_raw, anth_v4, 4), (extra_v6_raw, anth_v6, 6)):
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        net = ipaddress.ip_network(tok, strict=False)
+        if net.version != ver:
+            raise SystemExit(f"Expected IPv{ver} CIDR, got {tok}")
+        canon = str(net)
+        if canon not in target:
+            target.append(canon)
+
+with open(tmpl_path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+replacements = {
+    "__TUN_IF__": tun_if,
+    "__LOCAL_V4__": ", ".join(local_v4),
+    "__LOCAL_V6__": ", ".join(local_v6),
+    "__ANTHROPIC_V4__": ", ".join(anth_v4),
+    "__ANTHROPIC_V6__": ", ".join(anth_v6),
+}
+for k, v in replacements.items():
+    if k not in text:
+        raise SystemExit(f"Template missing placeholder {k}")
+    text = text.replace(k, v)
+
+if out_path == "-":
+    sys.stdout.write(text)
+else:
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(text)
+PY
+}
+
+cleanup_lock() {
+    if [[ -n "${KS_RELOAD_TMP:-}" ]]; then
+        /bin/rm -f "$KS_RELOAD_TMP" 2>/dev/null || true
+        KS_RELOAD_TMP=""
+    fi
+    if [[ -n "${ACTIVE_LOCK_DIR:-}" ]]; then
+        /bin/rm -rf "$ACTIVE_LOCK_DIR" 2>/dev/null || true
+        ACTIVE_LOCK_DIR=""
+    fi
+}
+
+acquire_lock() {
+    local ldir="${1:-$LOCK_DIR}"
+    local attempts=0
+    while ! /bin/mkdir "$ldir" 2>/dev/null; do
+        if [[ -f "${ldir}/pid" ]]; then
+            local owner_pid
+            owner_pid="$(/bin/cat "${ldir}/pid" 2>/dev/null || true)"
+            if [[ "$owner_pid" =~ ^[0-9]+$ ]] && ! /bin/kill -0 "$owner_pid" 2>/dev/null; then
+                /bin/rm -rf "$ldir" 2>/dev/null || true
+            fi
+        elif [[ -d "$ldir" ]]; then
+            # Recover orphaned lock directory whose creator crashed before writing pid
+            local mtime now age
+            mtime="$(/usr/bin/stat -f '%m' "$ldir" 2>/dev/null || echo 0)"
+            now="$(/bin/date '+%s')"
+            age=$((now - mtime))
+            if [[ "$mtime" -gt 0 && "$age" -ge 5 ]]; then
+                /bin/rm -rf "$ldir" 2>/dev/null || true
+            fi
+        fi
+        attempts=$((attempts + 1))
+        if [[ "$attempts" -ge 150 ]]; then
+            die "Timed out waiting for lock $ldir"
+        fi
+        /bin/sleep 0.2
+    done
+    printf '%s\n' "$$" > "${ldir}/pid"
+    ACTIVE_LOCK_DIR="$ldir"
+    trap cleanup_lock EXIT
+}
+
+rotate_daemon_log() {
+    if [[ -f "$DAEMON_LOG" && ! -L "$DAEMON_LOG" ]]; then
+        local sz
+        sz="$(/usr/bin/stat -f '%z' "$DAEMON_LOG" 2>/dev/null || echo 0)"
+        if [[ "$sz" =~ ^[0-9]+$ && "$sz" -gt 1048576 ]]; then
+            /bin/mv -f "$DAEMON_LOG" "${DAEMON_LOG}.1" 2>/dev/null || true
+        fi
+    fi
+}
+
+anchor_tun_if() {
+    local iface=""
+    if [[ -f "$ANCHOR_FILE" && ! -L "$ANCHOR_FILE" ]]; then
+        iface="$(/usr/bin/awk -F'"' '/^tun_if[[:space:]]*=/{print $2; exit}' "$ANCHOR_FILE" 2>/dev/null || true)"
+    fi
+    if [[ "$iface" =~ ^utun[0-9]+$ ]]; then
+        printf '%s\n' "$iface"
+    elif [[ "$CFG_TUN_IF" =~ ^utun[0-9]+$ ]]; then
+        printf '%s\n' "$CFG_TUN_IF"
+    else
+        printf '%s\n' ""
+    fi
+}
+
+check_parent_attachment() {
+    # Match only `anchor "com.apple/*"` at line start (never `scrub-anchor "com.apple/*"`)
+    "$PFCTL" -sr 2>/dev/null | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'
+}
+
+ensure_pflog0() {
+    if ! /sbin/ifconfig pflog0 >/dev/null 2>&1; then
+        /sbin/ifconfig pflog0 create >/dev/null 2>&1 || true
+    fi
+    /sbin/ifconfig pflog0 up >/dev/null 2>&1 || true
+}
+
+valid_decimal_token() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+# Returns 0 if token is active, 1 if absent, 2 if pfctl query failed.
+# Forces string comparison in awk so 64-bit tokens do not lose precision in double.
+token_status() {
+    local tok="${1:-}"
+    valid_decimal_token "$tok" || return 1
+    local out
+    if ! out="$("$PFCTL" -s References 2>/dev/null)"; then
+        return 2
+    fi
+    if printf '%s\n' "$out" | /usr/bin/awk -v t="$tok" '("" $3) == ("" t) { found=1 } END { exit !found }'; then
+        return 0
+    fi
+    return 1
+}
+
+expected_normalized_rules() {
+    "$PFCTL" -nvf "$ANCHOR_FILE" 2>/dev/null | /usr/bin/grep -E '^(block|pass) ' || true
+}
+
+live_normalized_rules() {
+    "$PFCTL" -a "$ANCHOR_NAME" -sr 2>/dev/null | /usr/bin/grep -E '^(block|pass) ' || true
+}
+
+count_live_rules() {
+    local cnt
+    cnt="$("$PFCTL" -a "$ANCHOR_NAME" -sr 2>/dev/null | /usr/bin/grep -cE '^(block|pass) ' || true)"
+    printf '%s\n' "${cnt:-0}"
+}
+
+verify_live_kernel_state() {
+    # 1. PF must be enabled
+    "$PFCTL" -s info 2>/dev/null | /usr/bin/grep -q '^Status: Enabled' || return 1
+    # 2. Parent anchor "com.apple/*" must be attached in main ruleset
+    check_parent_attachment || return 1
+    # 3. Exact normalized kernel rules must match compiled anchor file AND contain zero pass rules
+    local exp live
+    exp="$(expected_normalized_rules)"
+    live="$(live_normalized_rules)"
+    [[ -n "$exp" && "$exp" == "$live" ]] || return 1
+    if printf '%s\n' "$live" | /usr/bin/grep -q '^pass '; then
+        return 1
+    fi
+    # 4. All 4 required tables must be present in the sub-anchor
+    local tables tbl
+    tables="$("$PFCTL" -a "$ANCHOR_NAME" -s Tables 2>/dev/null)" || return 1
+    for tbl in local_v4 local_v6 anthropic_v4 anthropic_v6; do
+        printf '%s\n' "$tables" | /usr/bin/grep -qx "$tbl" || return 1
+    done
+    # 5. Owned token must be valid & active
+    [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || return 1
+    local tok
+    tok="$(/usr/bin/tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+    token_status "$tok" || return 1
+    return 0
+}
+
+scrub_anthropic_states() {
+    local cidr rc=0 v4_list v6_list
+    v4_list="$("$PFCTL" -a "$ANCHOR_NAME" -t anthropic_v4 -T show 2>/dev/null)" || return 1
+    v6_list="$("$PFCTL" -a "$ANCHOR_NAME" -t anthropic_v6 -T show 2>/dev/null)" || return 1
+    while IFS= read -r cidr; do
+        cidr="$(trim_ws "$cidr")"
+        [[ -z "$cidr" ]] && continue
+        "$PFCTL" -k 0.0.0.0/0 -k "$cidr" >/dev/null 2>&1 || rc=1
+    done <<< "$v4_list"
+    while IFS= read -r cidr; do
+        cidr="$(trim_ws "$cidr")"
+        [[ -z "$cidr" ]] && continue
+        "$PFCTL" -k ::/0 -k "$cidr" >/dev/null 2>&1 || rc=1
+    done <<< "$v6_list"
+    return "$rc"
+}
+
+write_armed_marker() {
+    local count sha tun_if ts epoch tmp
+    count="$(count_live_rules)"
+    sha="$(/usr/bin/shasum -a 256 "$ANCHOR_FILE" | /usr/bin/awk '{print $1}')"
+    tun_if="$(anchor_tun_if)"
+    [[ -n "$tun_if" ]] || return 1
+    ts="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    epoch="$(/bin/date '+%s')"
+    umask 022
+    tmp="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-armed.XXXXXX")" || return 1
+    if ! /bin/cat > "$tmp" <<EOF
+{"armed":true,"version":"${VERSION}","updated_epoch":${epoch},"updated_at":"${ts}","anchor":"${ANCHOR_NAME}","tun_if":"${tun_if}","rules":${count},"anchor_sha256":"${sha}"}
+EOF
+    then
+        /bin/rm -f "$tmp"
+        return 1
+    fi
+    /bin/chmod 644 "$tmp" && /bin/mv -f "$tmp" "$ARMED_FILE"
+}
+
+fail_closed_action() {
+    local reason="$1"
+    /bin/rm -f "$ARMED_FILE"
+    log "FAIL-CLOSED: $reason" >&2
+    if [[ "$CFG_FAIL_CLOSED_KILL" == "1" ]]; then
+        log "FAIL-CLOSED: terminating Claude processes (FAIL_CLOSED_KILL=1)" >&2
+        /usr/bin/pkill -x "Claude" 2>/dev/null || true
+        /usr/bin/pkill -x "Claude Helper" 2>/dev/null || true
+        /usr/bin/pkill -x "claude" 2>/dev/null || true
+    fi
+}
+
+resolve_network_service() {
+    local dev="$1"
+    [[ -n "$dev" ]] || return 0
+    /usr/sbin/networksetup -listallhardwareports 2>/dev/null | /usr/bin/awk -v dev="$dev" '
+        /^Hardware Port:/ { port = substr($0, 16) }
+        /^Device:/ { if ($2 == dev) { print port; exit } }
+    '
+}
+
+arm_locked() {
+    /bin/mkdir -p "$LOG_DIR"
+    rotate_daemon_log
+    load_config_soft "$CONFIG_FILE" 1
+
+    # Respect explicit administrative pause set by `off`
+    if [[ -f "$DISABLED_FILE" ]]; then
+        /bin/rm -f "$ARMED_FILE"
+        return 0
+    fi
+
+    if [[ ! -f "$ANCHOR_FILE" || -L "$ANCHOR_FILE" ]]; then
+        fail_closed_action "Anchor file missing or invalid: $ANCHOR_FILE"
+        exit 1
+    fi
+
+    # Dry-run parse check before touching kernel state
+    if ! "$PFCTL" -nf "$ANCHOR_FILE" >/dev/null 2>&1; then
+        fail_closed_action "Syntax validation failed for $ANCHOR_FILE"
+        exit 1
+    fi
+
+    # Never blindly flush /etc/pf.conf; require parent anchor "com.apple/*" to exist
+    if ! check_parent_attachment; then
+        fail_closed_action "Parent anchor \"com.apple/*\" missing from live main PF ruleset (refusing to flush system rules)"
+        exit 1
+    fi
+
+    ensure_pflog0
+
+    # Fast path: kernel rules, tables, parent attachment, PF status, and token all verified
+    if verify_live_kernel_state; then
+        write_armed_marker || {
+            fail_closed_action "Failed to refresh $ARMED_FILE"
+            exit 1
+        }
+        return 0
+    fi
+
+    # Load ONLY our sub-anchor (zero impact on sibling Apple anchors)
+    if ! "$PFCTL" -a "$ANCHOR_NAME" -f "$ANCHOR_FILE" >/dev/null 2>&1; then
+        fail_closed_action "Failed to load anchor $ANCHOR_NAME"
+        exit 1
+    fi
+
+    # Ensure we hold exactly one active PF enable reference token
+    local tok="" rc=1 new_tok="" acquired_now=0
+    if [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]]; then
+        tok="$(/usr/bin/tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+        if token_status "$tok"; then
+            rc=0
+        else
+            rc=$?
+        fi
+    fi
+
+    if [[ "$rc" -eq 2 ]]; then
+        fail_closed_action "pfctl -s References query failed"
+        exit 1
+    elif [[ "$rc" -ne 0 ]] || ! "$PFCTL" -s info 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
+        local out tmp_tok
+        if ! out="$("$PFCTL" -E 2>&1)"; then
+            fail_closed_action "pfctl -E failed: $out"
+            exit 1
+        fi
+        new_tok="$(printf '%s\n' "$out" | /usr/bin/awk '/Token :/{print $3; exit}')"
+        if ! valid_decimal_token "$new_tok"; then
+            fail_closed_action "Failed to parse decimal PF token from pfctl -E output"
+            exit 1
+        fi
+        acquired_now=1
+        umask 077
+        tmp_tok="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-tok.XXXXXX")" || {
+            "$PFCTL" -X "$new_tok" >/dev/null 2>&1 || true
+            fail_closed_action "Failed to create temp token file"
+            exit 1
+        }
+        if ! printf '%s\n' "$new_tok" > "$tmp_tok" || ! /bin/chmod 600 "$tmp_tok" || ! /bin/mv -f "$tmp_tok" "$TOKEN_FILE"; then
+            /bin/rm -f "$tmp_tok"
+            "$PFCTL" -X "$new_tok" >/dev/null 2>&1 || true
+            fail_closed_action "Failed to persist token file $TOKEN_FILE"
+            exit 1
+        fi
+        log "Acquired PF enable reference token"
+    fi
+
+    # Scrub any pre-existing PF states toward Anthropic/Statsig CIDRs (only on arm/re-arm)
+    scrub_anthropic_states || log "WARN: state scrub returned non-zero (tables may have had no active states)"
+
+    # Full kernel verification before writing armed marker
+    if ! verify_live_kernel_state; then
+        if [[ "$acquired_now" -eq 1 && -n "$new_tok" ]]; then
+            "$PFCTL" -X "$new_tok" >/dev/null 2>&1 || true
+            /bin/rm -f "$TOKEN_FILE"
+        fi
+        fail_closed_action "Post-load kernel state verification failed"
+        exit 1
+    fi
+
+    write_armed_marker || {
+        fail_closed_action "Failed to write $ARMED_FILE"
+        exit 1
+    }
+    log "Armed $ANCHOR_NAME successfully (tun_if=$(anchor_tun_if))"
+}
+
+cmd_arm() {
+    need_root
+    acquire_lock "$LOCK_DIR"
+    arm_locked
+}
+
+cmd_reload() {
+    need_root
+    acquire_lock "$LOCK_DIR"
+    local p
+    for p in "$INSTALL_DIR" "$TEMPLATE_FILE" "$CONFIG_FILE" "$ANCHOR_FILE" "$LOG_DIR"; do
+        [[ ! -L "$p" ]] || die "Refusing symlinked path during reload: $p"
+    done
+    load_config "$CONFIG_FILE" 1 || die "Config file not found: $CONFIG_FILE"
+    [[ -f "$TEMPLATE_FILE" ]] || die "Template file not found: $TEMPLATE_FILE (re-run install.sh)"
+
+    KS_RELOAD_TMP="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-anchor.XXXXXX")" || die "Failed to create temp file"
+    render_anchor_to_file "$TEMPLATE_FILE" "$KS_RELOAD_TMP"
+    if ! "$PFCTL" -nf "$KS_RELOAD_TMP" >/dev/null 2>&1; then
+        die "Rendered PF anchor failed pfctl -nf syntax check; existing anchor left untouched"
+    fi
+    /usr/bin/install -o root -g wheel -m 644 "$KS_RELOAD_TMP" "$ANCHOR_FILE"
+    /bin/rm -f "$KS_RELOAD_TMP"
+    KS_RELOAD_TMP=""
+    log "Re-rendered $ANCHOR_FILE from $CONFIG_FILE (tun_if=$CFG_TUN_IF)"
+
+    if [[ -f "$DISABLED_FILE" ]]; then
+        log "Kill Switch is currently paused ($DISABLED_FILE); run 'sudo ${INSTALL_DIR}/claude-killswitch on' when ready to arm."
+        return 0
+    fi
+    arm_locked
+}
+
+cmd_on() {
+    need_root
+    acquire_lock "$LOCK_DIR"
+    /bin/rm -f "$DISABLED_FILE"
+    arm_locked
+}
+
+cmd_off() {
+    need_root
+    acquire_lock "$LOCK_DIR"
+    # Set persistent administrative disable flag FIRST so LaunchDaemon StartInterval=10 will NOT re-arm
+    umask 022
+    printf 'disabled_at=%s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$DISABLED_FILE"
+    /bin/chmod 644 "$DISABLED_FILE"
+    /bin/rm -f "$ARMED_FILE"
+
+    local err=0
+    if ! "$PFCTL" -a "$ANCHOR_NAME" -F all >/dev/null 2>&1; then
+        log "ERROR: Failed to flush anchor $ANCHOR_NAME" >&2
+        err=1
+    fi
+    local rem
+    rem="$(count_live_rules)"
+    if [[ "$rem" -ne 0 ]]; then
+        log "ERROR: Anchor $ANCHOR_NAME still has $rem rules after flush" >&2
+        err=1
+    fi
+
+    if [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]]; then
+        local tok
+        tok="$(/usr/bin/tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+        if valid_decimal_token "$tok"; then
+            if token_status "$tok"; then
+                if ! "$PFCTL" -X "$tok" >/dev/null 2>&1; then
+                    log "ERROR: Failed to release PF token $tok" >&2
+                    err=1
+                elif token_status "$tok"; then
+                    log "ERROR: PF token $tok still active after pfctl -X" >&2
+                    err=1
+                else
+                    /bin/rm -f "$TOKEN_FILE"
+                fi
+            else
+                /bin/rm -f "$TOKEN_FILE"
+            fi
+        else
+            /bin/rm -f "$TOKEN_FILE"
+        fi
+    fi
+
+    if [[ "$err" -ne 0 ]]; then
+        die "Disarm incomplete; inspect PF state manually"
+    fi
+    log "Disarmed $ANCHOR_NAME (paused via $DISABLED_FILE; run 'sudo ${INSTALL_DIR}/claude-killswitch on' to re-enable)"
+}
+
+cmd_verify() {
+    need_root
+    [[ ! -f "$DISABLED_FILE" ]] || return 1
+    [[ -f "$ARMED_FILE" && ! -L "$ARMED_FILE" ]] || return 1
+    verify_live_kernel_state
+}
+
+cmd_status() {
+    need_root
+    load_config_soft "$CONFIG_FILE" 1
+    local tun_if
+    tun_if="$(anchor_tun_if)"
+
+    echo "=== claude-killswitch v${VERSION} ==="
+    echo "=== Administrative Pause ==="
+    if [[ -f "$DISABLED_FILE" ]]; then
+        echo "PAUSED ($(/bin/cat "$DISABLED_FILE"))"
+    else
+        echo "ACTIVE (not paused)"
+    fi
+    echo "=== PF Status ==="
+    "$PFCTL" -s info 2>/dev/null | /usr/bin/grep -E '^(Status:|Since|Checksum)' || true
+    echo "=== Parent Attachment ==="
+    if check_parent_attachment; then
+        echo 'OK: main ruleset contains anchor "com.apple/*"'
+    else
+        echo 'MISSING: anchor "com.apple/*" not in main ruleset!'
+    fi
+    echo "=== Kernel Verification ==="
+    if verify_live_kernel_state; then
+        echo "PASS: live kernel rules, tables, PF status, and token match $ANCHOR_FILE"
+    else
+        echo "FAIL: live kernel state does NOT match expected Kill Switch policy"
+    fi
+    echo "=== Armed Marker ($ARMED_FILE) ==="
+    if [[ -f "$ARMED_FILE" ]]; then
+        /bin/cat "$ARMED_FILE"
+    else
+        echo "(NOT ARMED)"
+    fi
+    echo "=== Anchor Rules & Hit Counters ($ANCHOR_NAME) ==="
+    "$PFCTL" -a "$ANCHOR_NAME" -vsr 2>/dev/null || echo "(no rules loaded)"
+    echo "=== Proxy TUN Interface (${tun_if:-unset}) ==="
+    if [[ -n "$tun_if" ]]; then
+        /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/awk 'NR<=4' || echo "(TUN DOWN)"
+    else
+        echo "(UNSET)"
+    fi
+}
+
+cmd_detect() {
+    echo "=== macOS Network & Proxy Environment Detection ==="
+    local phys_if phys_ip="" router_ip net_svc
+    phys_if="$(/usr/sbin/scutil <<<'show State:/Network/Global/IPv4' 2>/dev/null | /usr/bin/awk '/PrimaryInterface/{print $3; exit}')"
+    if [[ -n "$phys_if" ]]; then
+        phys_ip="$(/usr/sbin/ipconfig getifaddr "$phys_if" 2>/dev/null || true)"
+    fi
+    router_ip="$(/usr/sbin/scutil <<<'show State:/Network/Global/IPv4' 2>/dev/null | /usr/bin/awk '/Router/{print $3; exit}')"
+    net_svc="$(resolve_network_service "$phys_if")"
+
+    echo "Primary Physical Interface: ${phys_if:-unknown} (service=${net_svc:-unknown}, ip=${phys_ip:-none}, router=${router_ip:-none})"
+    echo ""
+    echo "Active utun* Interfaces:"
+    /usr/bin/python3 - <<'PY'
+import re, subprocess
+
+out = subprocess.check_output(["/sbin/ifconfig"], text=True, errors="ignore")
+blocks = re.split(r"(?m)^(?=[a-zA-Z0-9._-]+: )", out)
+fakeip_candidates = []
+found_any = False
+
+for blk in blocks:
+    m = re.match(r"^(utun\d+):\s+flags=[^\n]+", blk)
+    if not m:
+        continue
+    found_any = True
+    iface = m.group(1)
+    flags = re.search(r"flags=\d+<([^>]+)>", blk)
+    flags_s = flags.group(1) if flags else ""
+    v4s = re.findall(r"\binet\s+([0-9.]+)", blk)
+    v6s = re.findall(r"\binet6\s+([0-9a-fA-F:]+)", blk)
+    tag = ""
+    if any(ip.startswith("198.18.") or ip.startswith("198.19.") for ip in v4s):
+        tag = "  <-- Fake-IP proxy TUN candidate"
+        fakeip_candidates.append(iface)
+    elif any(ip.startswith("100.") for ip in v4s):
+        tag = "  (Tailscale / CGNAT tunnel — NOT your proxy TUN)"
+    addrs = ", ".join(v4s + v6s) or "no IP"
+    print(f"  {iface:<10} [{flags_s}] {addrs}{tag}")
+
+if not found_any:
+    print("  (No active utun* interfaces found — enable TUN mode in your proxy client first)")
+
+print("")
+if len(fakeip_candidates) == 1:
+    print("Recommended install command:")
+    print(f"  sudo ./install.sh --tun-if {fakeip_candidates[0]}")
+elif len(fakeip_candidates) > 1:
+    print(f"Multiple Fake-IP TUN interfaces detected ({', '.join(fakeip_candidates)}).")
+    print("Pin a fixed TUN device name in your proxy client config, then pass --tun-if <utunN>.")
+else:
+    print("No 198.18.x.x Fake-IP TUN interface auto-detected.")
+    print("Verify your proxy TUN interface name with `ifconfig`, then pass --tun-if <utunN>.")
+PY
+
+    echo ""
+    echo "Detected Proxy Core Processes (proxy core must run as uid=0 / root):"
+    /usr/bin/python3 - <<'PY'
+import os, re, subprocess
+
+out = subprocess.check_output(["/bin/ps", "-axo", "uid=,pid=,comm="], text=True, errors="ignore")
+core_pat = re.compile(r"^(verge-mihomo|mihomo|mihomo-.*|clash-meta|clash-verge-service|clash-party-service|sing-box|xray|v2ray|stash-.*|surge-.*)$", re.I)
+ui_pat = re.compile(r"^(clash-verge|clash party|mihomo party|stash|surge)$", re.I)
+
+found_core = 0
+found_root_core = 0
+for line in out.splitlines():
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3:
+        continue
+    uid, pid, path = parts[0], parts[1], parts[2]
+    base = os.path.basename(path)
+    if core_pat.match(base):
+        found_core += 1
+        if uid == "0":
+            found_root_core += 1
+            status = "OK (root)"
+        else:
+            status = f"INFO (non-root uid={uid})"
+        print(f"  pid={pid:<7} uid={uid:<5} {base:<24} {status}  [{path}]")
+    elif ui_pat.match(base):
+        print(f"  pid={pid:<7} uid={uid:<5} {base:<24} (UI app — check root core above)")
+
+if found_core == 0:
+    print("  (No common proxy core binary matched; confirm your TUN proxy core runs as uid=0)")
+elif found_root_core == 0:
+    print("  [WARN] No root-owned (uid=0) proxy core detected — enable TUN Service Mode before installing!")
+PY
+}
+
+cmd_audit() {
+    if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
+        load_config_soft "$CONFIG_FILE" 1
+    else
+        load_config_soft "$CONFIG_FILE" 0
+    fi
+    local tun_if phys_if net_svc
+    tun_if="$(anchor_tun_if)"
+    phys_if="$(/usr/sbin/scutil <<<'show State:/Network/Global/IPv4' 2>/dev/null | /usr/bin/awk '/PrimaryInterface/{print $3; exit}')"
+    net_svc="$(resolve_network_service "$phys_if")"
+
+    echo "=== 1. TUN Interface & Kill Switch Status ==="
+    if [[ -n "$tun_if" ]]; then
+        /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/awk 'NR<=3' || echo "TUN $tun_if: DOWN"
+    else
+        echo "TUN interface: NOT CONFIGURED"
+    fi
+    if [[ -f "$ARMED_FILE" ]]; then
+        echo "Kill Switch armed: $(/bin/cat "$ARMED_FILE")"
+    else
+        echo "Kill Switch armed: NO ($ARMED_FILE missing)"
+    fi
+    if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
+        if verify_live_kernel_state; then
+            echo "Live PF kernel verification: PASS"
+        else
+            echo "Live PF kernel verification: FAIL"
+        fi
+    else
+        echo "Live PF kernel verification: (run with sudo for full kernel state check)"
+    fi
+
+    echo "=== 2. Residual Direct Sockets to Anthropic / Statsig ==="
+    /usr/bin/python3 - "$DEFAULT_ANTHROPIC_V4" "$DEFAULT_ANTHROPIC_V6" "$CFG_EXTRA_BLOCK_V4" "$CFG_EXTRA_BLOCK_V6" <<'PY'
+import ipaddress, re, subprocess, sys
+
+nets = []
+for raw in sys.argv[1:5]:
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok:
+            try:
+                nets.append(ipaddress.ip_network(tok, strict=False))
+            except ValueError:
+                pass
+
+p = subprocess.run(["/usr/sbin/lsof", "-i", "-nP"], capture_output=True, text=True)
+if p.returncode not in (0, 1):
+    print("lsof error (rc={}): {}".format(p.returncode, p.stderr.strip()))
+    sys.exit(0)
+hits = []
+for line in p.stdout.splitlines()[1:]:
+    m = re.search(r"->(?:\[([0-9a-fA-F:]+)\]|([0-9.]+)):(\d+)", line)
+    if not m:
+        continue
+    ip_s = m.group(1) or m.group(2)
+    try:
+        ip = ipaddress.ip_address(ip_s)
+    except ValueError:
+        continue
+    if any(ip in n for n in nets):
+        hits.append(line)
+print("Matched direct sockets: {}".format(len(hits)))
+for h in hits[:10]:
+    print(" ", h)
+PY
+
+    echo "=== 3. Mihomo / Clash Selector DIRECT Fallback Check ==="
+    # Pass MIHOMO_SECRET via in-memory stdin pipe (never on argv or env)
+    printf '%s' "$CFG_MIHOMO_SECRET" | /usr/bin/python3 -c '
+import glob, http.client, json, os, pwd, re, socket, stat, sys, urllib.parse
+
+api_cfg, claude_group = sys.argv[1:3]
+secret_cfg = sys.stdin.read()
+
+sudo_user = os.environ.get("SUDO_USER", "")
+pw = pwd.getpwnam(sudo_user) if sudo_user else pwd.getpwuid(os.getuid())
+uid = str(pw.pw_uid)
+allowed_uids = {0, pw.pw_uid}
+
+def is_trusted_socket(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    if st.st_uid not in allowed_uids:
+        return False
+    if (st.st_mode & 0o022) != 0:
+        return False
+    return True
+
+def connect_mihomo():
+    secret = secret_cfg
+    if api_cfg.startswith("http://") or api_cfg.startswith("https://"):
+        u = urllib.parse.urlparse(api_cfg)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=5)
+        return conn, secret, api_cfg
+
+    cands = []
+    if api_cfg.startswith("/"):
+        cands.append(api_cfg)
+    else:
+        cands.append(f"/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock")
+        cands.extend(sorted(
+            glob.glob(f"/tmp/mihomo-party-{uid}-*.sock"),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        ))
+
+    sock_path = None
+    for cand in cands:
+        if not is_trusted_socket(cand):
+            continue
+        ts = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ts.settimeout(2)
+        try:
+            ts.connect(cand)
+            sock_path = cand
+            break
+        except OSError:
+            continue
+        finally:
+            ts.close()
+    if not sock_path:
+        return None, "", ""
+
+    if not secret and "verge-mihomo.sock" in sock_path:
+        cfg = os.path.join(pw.pw_dir, "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml")
+        if os.path.isfile(cfg) and not os.path.islink(cfg):
+            with open(cfg, encoding="utf-8", errors="ignore") as f:
+                m = re.search(r"^\s*secret:\s*[\x27\"]?([^\x27\"\n#]+)", f.read(), re.M)
+            if m:
+                secret = m.group(1).strip()
+
+    class UnixHTTP(http.client.HTTPConnection):
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(sock_path)
+            self.sock = s
+
+    return UnixHTTP("localhost"), secret, sock_path
+
+conn, secret, desc = connect_mihomo()
+if not conn:
+    print("(No trusted Mihomo/Clash controller detected; skipping selector audit)")
+    sys.exit(0)
+
+try:
+    hdrs = {"Authorization": f"Bearer {secret}"} if secret else {}
+    conn.request("GET", "/proxies", headers=hdrs)
+    resp = conn.getresponse()
+    if resp.status != 200:
+        print(f"Mihomo API ({desc}) error: HTTP {resp.status}")
+        sys.exit(0)
+    data = json.loads(resp.read().decode("utf-8")).get("proxies", {})
+except Exception as e:
+    print(f"Mihomo API ({desc}) error: {e}")
+    sys.exit(0)
+
+targets = []
+if claude_group and claude_group in data:
+    targets.append(claude_group)
+for k, v in data.items():
+    if not isinstance(v, dict) or not v.get("all"):
+        continue
+    if k in targets:
+        continue
+    if "claude" in k.lower() or k == "GLOBAL":
+        targets.append(k)
+
+if not targets:
+    print("(No Claude/GLOBAL selector groups found in Mihomo API)")
+else:
+    for k in targets:
+        v = data[k]
+        all_p = v.get("all") or []
+        now = v.get("now")
+        has_direct = "DIRECT" in all_p
+        print(f"  {k}: now={now} has_DIRECT={has_direct} count={len(all_p)} all={all_p}")
+' "$CFG_MIHOMO_API" "$CFG_CLAUDE_GROUP"
+
+    echo "=== 4. System DNS & Resolver Check ==="
+    if [[ -n "$net_svc" ]]; then
+        local dns_list
+        dns_list="$(/usr/sbin/networksetup -getdnsservers "$net_svc" 2>/dev/null | /usr/bin/tr '\n' ' ')"
+        echo "Network Service ($net_svc / $phys_if) DNS: $dns_list"
+        if printf '%s' "$dns_list" | /usr/bin/grep -Eq '\b(1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4)\b'; then
+            echo "  [WARN] Public DoH-capable DNS detected on $net_svc; browsers may auto-upgrade to DoH on TUN loss."
+        fi
+    else
+        echo "Primary network service: unknown"
+    fi
+    /usr/sbin/scutil --dns | /usr/bin/awk '/nameserver\[/{c++; if(c<=6) print "  " $0}'
+}
+
+rule_block_packets() {
+    local needle="$1"
+    "$PFCTL" -a "$ANCHOR_NAME" -vsr 2>/dev/null | /usr/bin/awk -v needle="$needle" '
+        /^block / { hit = (index($0, needle) > 0) ? 1 : 0; if (hit) matched++; next }
+        hit && /Packets:/ { for (i=1; i<=NF; i++) if ($i=="Packets:") sum += $(i+1); hit=0 }
+        END { if (matched == 0) print -1; else print sum + 0 }'
+}
+
+rule_index() {
+    local needle="$1"
+    "$PFCTL" -a "$ANCHOR_NAME" -sr 2>/dev/null | /usr/bin/awk -v needle="$needle" '
+        BEGIN { idx = 0; found = 0 }
+        /^block / { if (index($0, needle) > 0) { print idx + 0; found = 1; exit } idx++ }
+        END { if (!found) print -1 }'
+}
+
+cleanup_test() {
+    if [[ -n "${KS_TCPDUMP_PID:-}" ]]; then
+        /bin/kill "$KS_TCPDUMP_PID" 2>/dev/null || true
+        wait "$KS_TCPDUMP_PID" 2>/dev/null || true
+        KS_TCPDUMP_PID=""
+    fi
+    if [[ -n "${KS_PFLOG_TMP:-}" ]]; then
+        /bin/rm -f "$KS_PFLOG_TMP" 2>/dev/null || true
+        KS_PFLOG_TMP=""
+    fi
+    if [[ -n "${KS_PFLOG_ERR:-}" ]]; then
+        /bin/rm -f "$KS_PFLOG_ERR" 2>/dev/null || true
+        KS_PFLOG_ERR=""
+    fi
+    cleanup_lock
+}
+
+cmd_test() {
+    need_root
+    # Use a dedicated test lock so the 10s LaunchDaemon watchdog can keep refreshing .armed
+    acquire_lock "$TEST_LOCK_DIR"
+    if [[ -e "$CONFIG_FILE" ]]; then
+        load_config "$CONFIG_FILE" 1
+    fi
+    verify_live_kernel_state || die "Kill Switch is NOT armed/verified; refusing to run live tests"
+
+    local phys_if_arg="" force_anthropic=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --check-anthropic)
+                force_anthropic=1
+                shift
+                ;;
+            -*)
+                die "Unknown option for test: $1"
+                ;;
+            *)
+                [[ -z "$phys_if_arg" ]] || die "Unexpected extra argument: $1"
+                phys_if_arg="$1"
+                shift
+                ;;
+        esac
+    done
+
+    local tun_if phys_if phys_ip router_ip test_user sub_re
+    tun_if="$(anchor_tun_if)"
+    [[ -n "$tun_if" ]] || die "Cannot determine configured TUN interface from $ANCHOR_FILE"
+    phys_if="${phys_if_arg:-$(/usr/sbin/scutil <<<'show State:/Network/Global/IPv4' 2>/dev/null | /usr/bin/awk '/PrimaryInterface/{print $3; exit}')}"
+    [[ -n "$phys_if" ]] || die "Cannot determine primary physical interface (pass explicitly, e.g. en0 or en1)"
+    case "$phys_if" in
+        "$tun_if"|utun*|lo*|ipsec*|ppp*|gif*|stf*|bridge*|awdl*|pflog*|anpi*|llw*|vmenet*)
+            die "Refusing virtual/loopback interface as phys_if: $phys_if (pass explicit physical interface, e.g. en0)"
+            ;;
+    esac
+    /sbin/ifconfig "$phys_if" >/dev/null 2>&1 || die "Physical interface does not exist: $phys_if"
+    phys_ip="$(/usr/sbin/ipconfig getifaddr "$phys_if" 2>/dev/null || true)"
+    router_ip="$(/usr/sbin/scutil <<<'show State:/Network/Global/IPv4' 2>/dev/null | /usr/bin/awk '/Router/{print $3; exit}')"
+    test_user="${SUDO_USER:-$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")}"
+    [[ -n "$test_user" && "$test_user" != "root" ]] || die "Cannot determine non-root test user (invoke via sudo from a normal user shell)"
+    /usr/bin/id "$test_user" >/dev/null 2>&1 || die "Invalid test user: $test_user"
+
+    sub_re="$(escape_ere "$SUB_ANCHOR_LOG_PREFIX")"
+
+    # Start live pflog0 packet-level capture for exact (anchor, subrule, proto, phys_if, src_port, dst) attribution
+    ensure_pflog0
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    KS_PFLOG_TMP="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-pflog.XXXXXX")" || {
+        umask "$old_umask"
+        die "Failed to create pflog temp file"
+    }
+    KS_PFLOG_ERR="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-pflog-err.XXXXXX")" || {
+        umask "$old_umask"
+        /bin/rm -f "$KS_PFLOG_TMP"
+        KS_PFLOG_TMP=""
+        die "Failed to create pflog stderr temp file"
+    }
+    umask "$old_umask"
+    trap cleanup_test EXIT
+
+    /usr/sbin/tcpdump -nn -e -q -l --immediate-mode -s 256 -i pflog0 >"$KS_PFLOG_TMP" 2>"$KS_PFLOG_ERR" &
+    KS_TCPDUMP_PID=$!
+    local wait_i=0
+    while [[ "$wait_i" -lt 20 ]]; do
+        if ! /bin/kill -0 "$KS_TCPDUMP_PID" 2>/dev/null; then
+            die "tcpdump on pflog0 exited prematurely: $(/bin/cat "$KS_PFLOG_ERR" 2>/dev/null)"
+        fi
+        if /usr/bin/grep -q 'listening on pflog0' "$KS_PFLOG_ERR" 2>/dev/null; then
+            break
+        fi
+        /bin/sleep 0.1
+        wait_i=$((wait_i + 1))
+    done
+    if ! /usr/bin/grep -q 'listening on pflog0' "$KS_PFLOG_ERR" 2>/dev/null; then
+        die "Timed out waiting for tcpdump on pflog0: $(/bin/cat "$KS_PFLOG_ERR" 2>/dev/null)"
+    fi
+
+    echo "=== Zero-Downtime Kill Switch Verification (tun_if=$tun_if, phys_if=$phys_if, router=${router_ip:-none}, user=$test_user) ==="
+    echo "NOTE: Proxy stays running throughout; negative probes bind to $phys_if (IP_BOUND_IF / dig -b) and require exact anchor+subrule+proto+source-port attribution in pflog0."
+
+    local fail=0
+
+    probe_blocked() {
+        local label="$1" expected_rcs="$2" rule_needle="$3" proto_tag="$4" dst_ip="$5" dst_port="$6" fixed_sp="$7"; shift 7
+        local before after delta rc=0 out="" start_line sp pflog_hit="" dst_re pat poll_i ridx
+        ridx="$(rule_index "$rule_needle")" || ridx=-1
+        before="$(rule_block_packets "$rule_needle")" || before=-1
+        start_line="$(/usr/bin/wc -l < "$KS_PFLOG_TMP" | /usr/bin/tr -d ' ')"
+        out="$("$@" 2>&1)" || rc=$?
+        after="$(rule_block_packets "$rule_needle")" || after=-1
+
+        if [[ -n "$fixed_sp" ]]; then
+            sp="$fixed_sp"
+        else
+            sp="$(printf '%s\n' "$out" | /usr/bin/awk -F= '/^SRC_PORT=[0-9]+$/{print $2; exit}')"
+        fi
+
+        if [[ "$ridx" -lt 0 || "$before" -lt 0 || "$after" -lt 0 ]]; then
+            echo "  [FAIL] $label (PF rule lookup/counter error: ridx=$ridx before=$before after=$after)"
+            fail=1
+            return
+        fi
+        delta=$((after - before))
+
+        local rc_ok=0
+        case " ${expected_rcs} " in
+            *" ${rc} "*) rc_ok=1 ;;
+        esac
+
+        if [[ -n "$sp" ]]; then
+            dst_re="$(escape_ere "$dst_ip")"
+            pat="rule [0-9]+\\.${sub_re}\\.${ridx}/0\\(match\\): block out on ${phys_if}: .*\\.${sp} > ${dst_re}\\.${dst_port}: ${proto_tag}"
+            poll_i=0
+            while [[ "$poll_i" -lt 30 ]]; do
+                pflog_hit="$(/usr/bin/tail -n "+$((start_line + 1))" "$KS_PFLOG_TMP" 2>/dev/null | /usr/bin/grep -E "$pat" | /usr/bin/head -n 1 || true)"
+                [[ -n "$pflog_hit" ]] && break
+                /bin/sleep 0.05
+                poll_i=$((poll_i + 1))
+            done
+        fi
+
+        if [[ "$rc_ok" -eq 1 && "$delta" -gt 0 && -n "$pflog_hit" ]]; then
+            echo "  [PASS] $label (rc=$rc, sp=$sp, rule=#$ridx, pf_rule_pkts=+$delta, pflog0=matched)"
+        else
+            echo "  [FAIL] $label (rc=$rc expected=[$expected_rcs], sp=${sp:-none}, rule=#$ridx, pf_rule_pkts=+$delta, pflog0=$([[ -n "$pflog_hit" ]] && echo matched || echo MISS))"
+            if [[ -n "$out" ]]; then
+                printf '         detail: %s\n' "$(printf '%s\n' "$out" | /usr/bin/tr '\r\n' '  ' | /usr/bin/cut -c1-200)"
+            fi
+            fail=1
+        fi
+    }
+
+    local r_tcp_pub='inet proto tcp from any to ! <local_v4> user >= 1'
+    local r_udp_pub='inet proto udp from any to ! <local_v4> user >= 1'
+    local r_udp_dns='inet proto udp from any to ! 127.0.0.0/8 port = 53 user >= 1'
+    local r_tcp_dot='inet proto tcp from any to ! 127.0.0.0/8 port = 853 user >= 1'
+    local r_v6_pub='inet6 proto tcp from any to ! <local_v6> user >= 1'
+    local r_anth_v4='inet from any to <anthropic_v4>'
+
+    # --- Phase 1: Harmless controlled destinations FIRST ---
+    # Exit code contract for Python probes: 0=leaked/connected, 10=expected PF block error, 20=setup/unexpected error
+    probe_blocked "uid($test_user) IP_BOUND_IF TCP/443 on $phys_if -> 1.1.1.1" "10" "$r_tcp_pub" "tcp " "1.1.1.1" "443" "" \
+        /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(2.0)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.connect((sys.argv[2], int(sys.argv[3])))
+    sys.exit(0)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH) else 20)
+finally:
+    s.close()
+' "$phys_if" "1.1.1.1" "443"
+
+    probe_blocked "uid($test_user) IP_BOUND_IF TCP/443 on $phys_if -> 8.8.8.8" "10" "$r_tcp_pub" "tcp " "8.8.8.8" "443" "" \
+        /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(2.0)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.connect((sys.argv[2], int(sys.argv[3])))
+    sys.exit(0)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH) else 20)
+finally:
+    s.close()
+' "$phys_if" "8.8.8.8" "443"
+
+    probe_blocked "uid($test_user) IP_BOUND_IF UDP/53 on $phys_if -> 8.8.8.8" "10" "$r_udp_dns" "UDP, " "8.8.8.8" "53" "" \
+        /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(1.5)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.sendto(q, ("8.8.8.8", 53))
+    s.recvfrom(512)
+    sys.exit(0)
+except socket.timeout as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno == errno.EHOSTUNREACH else 20)
+finally:
+    s.close()
+' "$phys_if"
+
+    if [[ -n "$router_ip" ]]; then
+        local route_if
+        route_if="$(/sbin/route -n get "$router_ip" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}' || true)"
+        if [[ "$route_if" == "$phys_if" && -n "$phys_ip" ]]; then
+            local dig_sp=""
+            dig_sp="$(/usr/bin/python3 -c 'import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((sys.argv[1],0)); print(s.getsockname()[1]); s.close()' "$phys_ip" 2>/dev/null || true)"
+            if [[ -n "$dig_sp" ]]; then
+                probe_blocked "uid($test_user) UDP/53 on $phys_if -> LAN router $router_ip (dig)" "9" "$r_udp_dns" "UDP, " "$router_ip" "53" "$dig_sp" \
+                    /usr/bin/sudo -u "$test_user" /usr/bin/env HOME=/nonexistent /usr/bin/dig -b "${phys_ip}#${dig_sp}" +tries=1 +time=1 @"$router_ip" example.com
+            else
+                echo "  [FAIL] uid($test_user) UDP/53 on $phys_if -> LAN router $router_ip (failed to allocate ephemeral port on $phys_ip)"
+                fail=1
+            fi
+        else
+            probe_blocked "uid($test_user) IP_BOUND_IF UDP/53 on $phys_if -> LAN router $router_ip" "10" "$r_udp_dns" "UDP, " "$router_ip" "53" "" \
+                /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+q = b"\x12\x35\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(1.5)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.sendto(q, (sys.argv[2], 53))
+    s.recvfrom(512)
+    sys.exit(0)
+except socket.timeout as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno == errno.EHOSTUNREACH else 20)
+finally:
+    s.close()
+' "$phys_if" "$router_ip"
+        fi
+    else
+        echo "  [WARN] No IPv4 LAN router detected; LAN router UDP/53 probe skipped"
+    fi
+
+    probe_blocked "uid($test_user) IP_BOUND_IF UDP/443 (QUIC) on $phys_if -> 1.1.1.1" "10" "$r_udp_pub" "UDP, " "1.1.1.1" "443" "" \
+        /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(1.5)
+    s.connect(("1.1.1.1", 443))
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.send(b"\xc0\x00\x00\x00\x01\x08testquic")
+    s.recv(64)
+    sys.exit(0)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH) else 20)
+finally:
+    s.close()
+' "$phys_if"
+
+    probe_blocked "uid($test_user) IP_BOUND_IF TCP/853 (DoT) on $phys_if -> 1.1.1.1" "10" "$r_tcp_dot" "tcp " "1.1.1.1" "853" "" \
+        /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(1.5)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.connect(("1.1.1.1", 853))
+    sys.exit(0)
+except socket.timeout as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno == errno.EHOSTUNREACH else 20)
+finally:
+    s.close()
+' "$phys_if"
+
+    local has_global_v6
+    has_global_v6="$(/sbin/ifconfig "$phys_if" 2>/dev/null | /usr/bin/awk '/inet6 / && $2 !~ /^fe80:/ && $2 !~ /^fd/ && $2 !~ /^fc/ {print $2; exit}' || true)"
+    if [[ -n "$has_global_v6" ]]; then
+        probe_blocked "uid($test_user) IPV6_BOUND_IF TCP/443 on $phys_if -> 2606:4700:4700::1111" "10" "$r_v6_pub" "tcp " "2606:4700:4700::1111" "443" "" \
+            /usr/bin/sudo -u "$test_user" /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IPV6, 125, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("::", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(2.0)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.connect(("2606:4700:4700::1111", 443))
+    sys.exit(0)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH) else 20)
+finally:
+    s.close()
+' "$phys_if"
+    else
+        echo "  [INFO] $phys_if has no global IPv6 address; inet6 + proto-41 rules verified in kernel via verify_live_kernel_state"
+    fi
+
+    # --- Phase 2: Re-verify kernel state, then test root -> Anthropic CIDR drop rule ONLY if Phase 1 passed ---
+    if [[ "$fail" -eq 0 ]]; then
+        verify_live_kernel_state || die "Kernel verification failed immediately before Anthropic CIDR probe"
+        probe_blocked "root IP_BOUND_IF TCP/443 on $phys_if -> Anthropic CIDR (160.79.104.10)" "10" "$r_anth_v4" "tcp " "160.79.104.10" "443" "" \
+            /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(sys.argv[1]))
+    s.bind(("", 0))
+    print(f"SRC_PORT={s.getsockname()[1]}", flush=True)
+    s.settimeout(1.5)
+except Exception as e:
+    print(f"setup_error: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(20)
+try:
+    s.connect(("160.79.104.10", 443))
+    sys.exit(0)
+except socket.timeout as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10)
+except OSError as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(10 if e.errno == errno.EHOSTUNREACH else 20)
+finally:
+    s.close()
+' "$phys_if"
+    else
+        echo "  [SKIP] Skipping Anthropic CIDR root probe because earlier PF block probe failed!"
+    fi
+
+    # --- Phase 3: Positive connectivity & zero-misfire verification ---
+    local nonce_host dns_ip tun_v4=""
+    tun_v4="$(/sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/awk '/inet /{print $2; exit}' || true)"
+    nonce_host="ks-verify-$(/bin/date '+%s')-$$.example.com"
+    if /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>'; then
+        if [[ "$tun_v4" =~ ^198\.1[89]\. ]]; then
+            dns_ip="$(/usr/bin/sudo -u "$test_user" /usr/bin/dscacheutil -q host -a name "$nonce_host" 2>/dev/null | /usr/bin/awk '/^ip_address:/{print $2; exit}' || true)"
+            if [[ "$dns_ip" =~ ^198\.1[89]\. ]]; then
+                echo "  [PASS] Fresh uncached DNS hijacked by Fake-IP TUN $tun_if ($nonce_host -> $dns_ip)"
+            else
+                echo "  [FAIL] Fresh uncached DNS check failed ($nonce_host -> ${dns_ip:-none}, expected Fake-IP 198.18-19.x.x)"
+                fail=1
+            fi
+        else
+            dns_ip="$(/usr/bin/sudo -u "$test_user" /usr/bin/dscacheutil -q host -a name "example.com" 2>/dev/null | /usr/bin/awk '/^ip_address:/{print $2; exit}' || true)"
+            if [[ -n "$dns_ip" ]]; then
+                echo "  [PASS] DNS resolution working via non-Fake-IP TUN $tun_if (example.com -> $dns_ip)"
+            else
+                echo "  [FAIL] DNS resolution failed via TUN $tun_if (example.com returned empty)"
+                fail=1
+            fi
+        fi
+    else
+        echo "  [FAIL] Proxy TUN interface $tun_if is not UP,RUNNING"
+        fail=1
+    fi
+
+    # 3b. Optional Mihomo selector allowlist + Anthropic trace check
+    if [[ "$fail" -eq 0 ]]; then
+        local selector_verified=0 selector_label=""
+        if [[ -n "$CFG_CLAUDE_GROUP" && -n "$CFG_ALLOWED_CLAUDE_NODES" ]]; then
+            local mihomo_check=""
+            # Pass MIHOMO_SECRET via in-memory stdin pipe (never argv/env)
+            mihomo_check="$(printf '%s' "$CFG_MIHOMO_SECRET" | /usr/bin/python3 -c '
+import glob, http.client, json, os, pwd, re, socket, stat, sys, urllib.parse
+
+user, api_cfg, group_name, allowed_raw = sys.argv[1:5]
+secret = sys.stdin.read()
+pw = pwd.getpwnam(user)
+uid = str(pw.pw_uid)
+allowed_uids = {0, pw.pw_uid}
+allowed = {x.strip() for x in allowed_raw.split(",") if x.strip()}
+
+def is_trusted_socket(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and (st.st_uid in allowed_uids) and ((st.st_mode & 0o022) == 0)
+
+if api_cfg.startswith("http://") or api_cfg.startswith("https://"):
+    u = urllib.parse.urlparse(api_cfg)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=5)
+else:
+    cands = [api_cfg] if api_cfg.startswith("/") else [
+        f"/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock",
+        *sorted(glob.glob(f"/tmp/mihomo-party-{uid}-*.sock"), key=lambda p: os.path.getmtime(p), reverse=True),
+    ]
+    sock_path = None
+    for cand in cands:
+        if not is_trusted_socket(cand):
+            continue
+        ts = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ts.settimeout(2)
+        try:
+            ts.connect(cand)
+            sock_path = cand
+            break
+        except OSError:
+            continue
+        finally:
+            ts.close()
+    if not sock_path:
+        print("ERR:no_trusted_sock")
+        sys.exit(1)
+    if not secret and "verge-mihomo.sock" in sock_path:
+        cfg = os.path.join(pw.pw_dir, "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml")
+        if os.path.isfile(cfg) and not os.path.islink(cfg):
+            with open(cfg, encoding="utf-8", errors="ignore") as f:
+                m = re.search(r"^\s*secret:\s*[\x27\"]?([^\x27\"\n#]+)", f.read(), re.M)
+            if m:
+                secret = m.group(1).strip()
+    class UnixHTTP(http.client.HTTPConnection):
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(sock_path)
+            self.sock = s
+    conn = UnixHTTP("localhost")
+
+hdrs = {"Authorization": f"Bearer {secret}"} if secret else {}
+conn.request("GET", "/proxies", headers=hdrs)
+resp = conn.getresponse()
+if resp.status != 200:
+    print(f"ERR:http_{resp.status}")
+    sys.exit(1)
+p = json.loads(resp.read().decode("utf-8")).get("proxies", {}).get(group_name)
+if not p:
+    print(f"ERR:missing_group:{group_name}")
+    sys.exit(1)
+all_nodes = p.get("all") or []
+now = p.get("now") or ""
+if not all_nodes or now not in allowed or not set(all_nodes).issubset(allowed):
+    print(f"ERR:now={now} all={all_nodes}")
+    sys.exit(1)
+print(f"OK:{now}")
+' "$test_user" "$CFG_MIHOMO_API" "$CFG_CLAUDE_GROUP" "$CFG_ALLOWED_CLAUDE_NODES")" || true
+            if [[ "$mihomo_check" == OK:* ]]; then
+                selector_verified=1
+                selector_label="${mihomo_check#OK:}"
+                echo "  [PASS] Mihomo group '$CFG_CLAUDE_GROUP' strictly locked to allowlist (now=$selector_label)"
+            else
+                echo "  [FAIL] Mihomo group '$CFG_CLAUDE_GROUP' allowlist check failed (${mihomo_check:-empty}); skipping Anthropic trace!"
+                fail=1
+            fi
+        fi
+
+        local should_probe_anthropic=0
+        if [[ "$fail" -eq 0 ]]; then
+            if [[ "$CFG_VERIFY_ANTHROPIC_TRACE" == "never" && "$force_anthropic" -eq 0 ]]; then
+                echo "  [INFO] Anthropic egress trace skipped (VERIFY_ANTHROPIC_TRACE=never)"
+            elif [[ "$force_anthropic" -eq 1 || "$CFG_VERIFY_ANTHROPIC_TRACE" == "always" || "$selector_verified" -eq 1 ]]; then
+                should_probe_anthropic=1
+            else
+                echo "  [INFO] Skipping live Anthropic trace (configure CLAUDE_GROUP + ALLOWED_CLAUDE_NODES or pass --check-anthropic)"
+            fi
+        fi
+
+        if [[ "$should_probe_anthropic" -eq 1 ]]; then
+            local trace_out trace_ip trace_loc forbidden_hit=0 fip
+            trace_out="$(/usr/bin/sudo -u "$test_user" /usr/bin/curl -q -fsS --max-time 10 https://api.anthropic.com/cdn-cgi/trace 2>/dev/null || true)"
+            trace_ip="$(printf '%s\n' "$trace_out" | /usr/bin/awk -F= '/^ip=/{print $2; exit}')"
+            trace_loc="$(printf '%s\n' "$trace_out" | /usr/bin/awk -F= '/^loc=/{print $2; exit}')"
+            if [[ -n "$CFG_FORBIDDEN_EGRESS_IPS" && -n "$trace_ip" ]]; then
+                while IFS= read -r fip; do
+                    fip="$(trim_ws "$fip")"
+                    if [[ -n "$fip" && "$trace_ip" == "$fip" ]]; then
+                        forbidden_hit=1
+                    fi
+                done <<< "$(printf '%s\n' "$CFG_FORBIDDEN_EGRESS_IPS" | /usr/bin/tr ',' '\n')"
+            fi
+            local loc_ok=1
+            if [[ -n "$CFG_EXPECTED_CLAUDE_LOC" && "$trace_loc" != "$CFG_EXPECTED_CLAUDE_LOC" ]]; then
+                loc_ok=0
+            fi
+            if [[ -n "$trace_ip" && "$forbidden_hit" -eq 0 && "$loc_ok" -eq 1 ]]; then
+                echo "  [PASS] Anthropic egress via proxy (ip=$trace_ip, loc=${trace_loc:-unknown}${selector_label:+, selector=$selector_label})"
+            else
+                echo "  [FAIL] Anthropic egress check failed (ip=${trace_ip:-none}, loc=${trace_loc:-none}, forbidden=$forbidden_hit, expected_loc=${CFG_EXPECTED_CLAUDE_LOC:-any})"
+                fail=1
+            fi
+        fi
+    else
+        echo "  [SKIP] Skipping Anthropic selector & trace probes because earlier check failed!"
+    fi
+
+    # 3c. General proxy egress connectivity check
+    local proxy_trace_ok=0 proxy_trace_out="" proxy_trace_code="" proxy_trace_ip=""
+    proxy_trace_out="$(/usr/bin/sudo -u "$test_user" /usr/bin/curl -q -fsS -w '\n__HTTP=%{http_code}\n' --max-time 10 "$CFG_PROXY_TEST_URL" 2>/dev/null || true)"
+    proxy_trace_code="$(printf '%s\n' "$proxy_trace_out" | /usr/bin/awk -F= '/^__HTTP=/{print $2; exit}')"
+    proxy_trace_ip="$(printf '%s\n' "$proxy_trace_out" | /usr/bin/awk -F= '/^ip=/{print $2; exit}')"
+    if [[ "$proxy_trace_code" == "200" ]]; then
+        proxy_trace_ok=1
+        echo "  [PASS] General proxy connectivity ($CFG_PROXY_TEST_URL HTTP 200${proxy_trace_ip:+, exit_ip=$proxy_trace_ip})"
+    else
+        echo "  [FAIL] General proxy connectivity failed ($CFG_PROXY_TEST_URL HTTP=${proxy_trace_code:-none})"
+        fail=1
+    fi
+
+    # 3d. 10-way concurrent connectivity check (exercises root proxy core under concurrent load to catch UID_MAX regressions)
+    local direct_out="" direct_rc=0 direct_ok=0
+    direct_out="$(printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n' | /usr/bin/xargs -P 10 -I{} \
+        /usr/bin/sudo -u "$test_user" /usr/bin/curl -q -fsS -o /dev/null -w '%{http_code}\n' --max-time 10 "$CFG_DIRECT_TEST_URL" 2>/dev/null)" || direct_rc=$?
+    direct_ok="$(printf '%s\n' "$direct_out" | /usr/bin/grep -c '^200$' || true)"
+    if [[ "$direct_rc" -eq 0 && "$direct_ok" -eq 10 ]]; then
+        echo "  [PASS] Concurrent connectivity under Kill Switch (10/10 HTTP 200 on $CFG_DIRECT_TEST_URL, xargs rc=0)"
+    else
+        echo "  [FAIL] Concurrent connectivity failed (xargs_rc=$direct_rc, ok=$direct_ok/10 on $CFG_DIRECT_TEST_URL)"
+        fail=1
+    fi
+
+    # Discover root outbound public TCP peers to catch UID_MAX misfires against active proxy servers
+    local observed_peers=""
+    observed_peers="$(/usr/bin/python3 - "$CFG_PROXY_SERVER_IPS" "$CFG_FORBIDDEN_EGRESS_IPS" "$DEFAULT_ANTHROPIC_V4" "$DEFAULT_ANTHROPIC_V6" <<'PY'
+import ipaddress, re, subprocess, sys
+
+peers = set()
+for raw in sys.argv[1:3]:
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok:
+            peers.add(tok)
+
+excluded = []
+for raw in sys.argv[3:5]:
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok:
+            excluded.append(ipaddress.ip_network(tok, strict=False))
+
+p = subprocess.run(["/usr/sbin/lsof", "-nP", "-u", "root", "-iTCP", "-sTCP:ESTABLISHED"], capture_output=True, text=True)
+if p.returncode == 0:
+    for line in p.stdout.splitlines()[1:]:
+        m = re.search(r"->(?:\[([0-9a-fA-F:]+)\]|([0-9.]+)):(\d+)", line)
+        if not m:
+            continue
+        ip_s = m.group(1) or m.group(2)
+        try:
+            ip = ipaddress.ip_address(ip_s)
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+            continue
+        if any(ip in n for n in excluded):
+            continue
+        peers.add(ip_s)
+
+print(",".join(sorted(peers)))
+PY
+)"
+
+    # 3e. Drain & gracefully stop pflog0 capture, require `0 packets dropped by kernel` and 0 proxy misfires
+    /bin/sleep 0.3
+    local tcpdump_alive=0
+    if [[ -n "${KS_TCPDUMP_PID:-}" ]] && /bin/kill -0 "$KS_TCPDUMP_PID" 2>/dev/null; then
+        tcpdump_alive=1
+        /bin/kill -INT "$KS_TCPDUMP_PID" 2>/dev/null || true
+        wait "$KS_TCPDUMP_PID" 2>/dev/null || true
+        KS_TCPDUMP_PID=""
+    fi
+
+    if [[ "$tcpdump_alive" -ne 1 || ! -r "$KS_PFLOG_TMP" || ! -r "$KS_PFLOG_ERR" ]]; then
+        echo "  [FAIL] pflog0 capture unhealthy (tcpdump_alive=$tcpdump_alive, log_readable=$([[ -r "$KS_PFLOG_TMP" ]] && echo yes || echo no))"
+        fail=1
+    elif ! /usr/bin/grep -Eq '(^|[[:space:]])0 packets dropped by kernel' "$KS_PFLOG_ERR" 2>/dev/null; then
+        echo "  [FAIL] pflog0 capture did not confirm 0 kernel drops: $(/usr/bin/tr '\r\n' ' ' < "$KS_PFLOG_ERR" 2>/dev/null | /usr/bin/cut -c1-160)"
+        fail=1
+    elif [[ "$proxy_trace_ok" -ne 1 ]]; then
+        echo "  [SKIP] Skipping proxy misfire assertion because general proxy connectivity probe failed"
+    elif [[ -n "$observed_peers" ]]; then
+        local peer_re="" p_ip esc
+        while IFS= read -r p_ip; do
+            [[ -z "$p_ip" ]] && continue
+            esc="$(escape_ere "$p_ip")"
+            peer_re="${peer_re:+${peer_re}|}${esc}"
+        done <<< "$(printf '%s\n' "$observed_peers" | /usr/bin/tr ',' '\n')"
+        local misfire_pat="${sub_re}\\.[0-9]+/0\\(match\\): block out on [a-z0-9]+: .* > (${peer_re})\\."
+        local proxy_misfires="" grep_rc=0
+        proxy_misfires="$(/usr/bin/grep -Ec "$misfire_pat" "$KS_PFLOG_TMP" 2>/dev/null)" || grep_rc=$?
+        if [[ "$grep_rc" -eq 1 ]]; then
+            echo "  [PASS] Root proxy egress non-interference (0 pflog0 hits across checked upstream peers, 0 kernel drops)"
+        elif [[ "$grep_rc" -eq 0 ]]; then
+            echo "  [FAIL] Root proxy egress hit Kill Switch ${proxy_misfires:-?} time(s) in pflog0!"
+            /usr/bin/grep -m 3 -E "$misfire_pat" "$KS_PFLOG_TMP" 2>/dev/null | /usr/bin/sed 's/^/         pflog0: /' || true
+            fail=1
+        else
+            echo "  [FAIL] Root proxy pflog0 check errored (grep_rc=$grep_rc)"
+            fail=1
+        fi
+    else
+        echo "  [PASS] pflog0 capture verified (0 packets dropped by kernel; configure PROXY_SERVER_IPS for explicit peer misfire checks)"
+    fi
+
+    cleanup_test
+    if [[ "$fail" -ne 0 ]]; then
+        die "One or more verification checks FAILED"
+    fi
+    echo "ALL KILL SWITCH VERIFICATION TESTS PASSED!"
+}
+
+cmd_render_anchor() {
+    local tmpl="" cfg="" out="-"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --template) [[ $# -ge 2 ]] || die "--template requires a value"; tmpl="$2"; shift 2 ;;
+            --config)   [[ $# -ge 2 ]] || die "--config requires a value"; cfg="$2"; shift 2 ;;
+            --output)   [[ $# -ge 2 ]] || die "--output requires a value"; out="$2"; shift 2 ;;
+            *) die "Unknown render-anchor option: $1" ;;
+        esac
+    done
+    [[ -n "$tmpl" && -n "$cfg" ]] || die "Usage: claude-killswitch render-anchor --template <tmpl> --config <conf> [--output <file|->]"
+    load_config "$cfg" 0 || die "Config file not found: $cfg"
+    render_anchor_to_file "$tmpl" "$out"
+}
+
+usage() {
+    local cmd_path="${INSTALL_DIR}/claude-killswitch"
+    /bin/cat <<EOF
+claude-killswitch v${VERSION} — Independent macOS XNU PF Kill Switch for Claude
+
+Usage:
+  sudo ${cmd_path} arm                         Arm or verify live PF sub-anchor (LaunchDaemon)
+  sudo ${cmd_path} on                          Clear administrative pause and arm immediately
+  sudo ${cmd_path} off                         Pause persistently, flush sub-anchor, release PF token
+  sudo ${cmd_path} reload                      Re-render PF anchor from /etc/claude-killswitch.conf & re-arm
+  sudo ${cmd_path} verify                      Exit 0 iff Kill Switch is armed and matches live kernel PF
+  sudo ${cmd_path} status                      Inspect PF status, live rules, hit counters, and TUN
+  sudo ${cmd_path} test [phys_if] [--check-anthropic]
+                                               Run zero-downtime IP_BOUND_IF + pflog0 verification
+  ${cmd_path} audit                            Run read-only 4-dimension leak risk audit
+  ${cmd_path} detect                           Inspect active utun*, physical NIC, and proxy core UID
+  ${cmd_path} version                          Print version
+EOF
+}
+
+case "${1:-}" in
+    arm)             cmd_arm ;;
+    on)              cmd_on ;;
+    off)             cmd_off ;;
+    reload)          cmd_reload ;;
+    verify)          cmd_verify ;;
+    status)          cmd_status ;;
+    audit)           cmd_audit ;;
+    detect)          cmd_detect ;;
+    test)            shift; cmd_test "$@" ;;
+    render-anchor)   shift; cmd_render_anchor "$@" ;;
+    version|--version|-v) echo "claude-killswitch v${VERSION}" ;;
+    help|--help|-h|"") usage ;;
+    *)
+        echo "Unknown command: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

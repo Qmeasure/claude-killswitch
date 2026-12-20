@@ -1,0 +1,51 @@
+# Claude Kill Switch — macOS XNU PF Pure-Deny Sub-Anchor
+# Loaded exclusively into com.apple/050.ClaudeKillSwitch (never modifies /etc/pf.conf).
+#
+# Design principles:
+#   1. ZERO `pass` rules -> ZERO floating state creation, ZERO interference with
+#      sibling Apple anchors (e.g. com.apple/200.AirDrop, com.apple/250.ApplicationFirewall).
+#   2. Every deny rule uses `quick` -> cannot be overridden by later Apple anchors.
+#   3. Interface negation `on ! $tun_if` -> default-denies ALL interfaces except the
+#      pinned proxy TUN (covers en0..en99, bridge*, ap1, anpi*, nan0, stf0, gif0,
+#      ipsec*, pdp_ip*, and other utun* tunnels).
+#   4. `user >= 1` (PF_OP_GE) on XNU `pf_match_uid()` blocks every real non-root UID
+#      (1..4294967294, including interactive users, non-root daemons, and nobody=-2)
+#      while skipping BOTH uid=0 (root proxy core) AND the XNU UID_MAX sentinel
+#      (2147483647 in <sys/syslimits.h> = unknown/unattributed socket).
+#      Using `user != 0` (PF_OP_NE) instead matches UID_MAX on root proxy post-close
+#      FINs and concurrent socket-lookup contention, injecting spurious local TCP RSTs.
+#      Tradeoff: Rules 3-4 skip unresolved-UID packets; Rule 1 (<anthropic_v4> incl.
+#      Statsig 34.128.128.0/24, <anthropic_v6>, proto 41) has NO `user` clause and
+#      remains unconditionally fail-closed even for root and UID_MAX.
+#   5. Explicit off-TUN fragment denies prevent fragmented packets skipping port checks.
+
+tun_if = "__TUN_IF__"
+
+# Loopback, RFC1918 LAN, link-local, multicast/broadcast (and optional Tailnet peer ranges)
+table <local_v4> const { __LOCAL_V4__ }
+table <local_v6> const { __LOCAL_V6__ }
+
+# Anthropic AS399358 + Statsig telemetry (2607:6bc0::/32 covers both ::/48 and :11::/48)
+table <anthropic_v4> const { __ANTHROPIC_V4__ }
+table <anthropic_v6> const { __ANTHROPIC_V6__ }
+
+# 1. Unconditionally block Anthropic/Statsig IPv4/IPv6 & 6to4 (proto 41) on EVERY interface
+#    except the pinned proxy TUN — no `user` clause, so even root / UID_MAX cannot leak.
+block drop out log quick on ! $tun_if inet  from any to <anthropic_v4>
+block drop out log quick on ! $tun_if inet6 from any to <anthropic_v6>
+block drop out log quick on ! $tun_if inet  proto 41
+
+# 2. Block unreassembled TCP/UDP fragments off-TUN (XNU pf_test_fragment skips port checks).
+block drop out log quick on ! $tun_if inet  proto { tcp, udp } from any to ! 127.0.0.0/8 fragment
+block drop out log quick on ! $tun_if inet6 proto { tcp, udp } from any to ! ::1/128     fragment
+
+# 3. Block all non-root DNS / DoT / DoQ (TCP & UDP 53, 853) off-TUN toward non-loopback
+#    destinations — ordered BEFORE <local_v4> so LAN router :53 and 100.100.100.100:53 are blocked.
+block drop out log quick on ! $tun_if inet  proto { tcp, udp } from any to ! 127.0.0.0/8 port { 53, 853 } user >= 1
+block drop out log quick on ! $tun_if inet6 proto { tcp, udp } from any to ! ::1/128     port { 53, 853 } user >= 1
+
+# 4. Catch-all: block all other non-root public TCP & UDP (IPv4 + IPv6, including QUIC
+#    UDP/443, DoH TCP/443, and third-party telemetry) on every interface except proxy TUN.
+#    `return` sends immediate local RST/ICMP without emitting packets onto physical NICs.
+block return out log quick on ! $tun_if inet  proto { tcp, udp } from any to ! <local_v4> user >= 1
+block return out log quick on ! $tun_if inet6 proto { tcp, udp } from any to ! <local_v6> user >= 1

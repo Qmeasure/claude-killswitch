@@ -1,0 +1,87 @@
+# ==============================================================================
+# claude-killswitch configuration (/etc/claude-killswitch.conf)
+# ==============================================================================
+# Installed as 0600 root:wheel (not readable or writable by non-root users).
+# Parsed strictly as KEY=VALUE pairs (never executed via shell `source`), so
+# shell expansions inside values are never evaluated. Duplicate keys are rejected.
+#
+# After editing /etc/claude-killswitch.conf, validate and apply changes with:
+#   sudo /Library/PrivilegedHelperTools/claude-killswitch/claude-killswitch reload
+# ==============================================================================
+
+# [REQUIRED] Pinned macOS TUN interface created by your root-owned proxy core
+# (Clash Verge Rev, Clash Party / Mihomo Party, ClashX Meta, sing-box, etc.).
+# Run `./bin/claude-killswitch detect` to inspect active utun* interfaces.
+# Format: utun<number>
+TUN_IF=utun1024
+
+# Allow Tailscale / CGNAT mesh peer ranges (100.64.0.0/10, fd7a:115c:a1e0::/48)
+# off-TUN so Tailnet P2P connections continue working while public internet is
+# blocked. Note: Tailscale DNS (100.100.100.100:53) is still blocked by Rule 3.
+# Set to 0 if you do not use Tailscale and want strictly RFC1918 LAN-only.
+ALLOW_TAILNET=1
+
+# Optional comma-separated extra IPv4/IPv6 CIDRs to block unconditionally off-TUN
+# (even for root / UID_MAX) in Rule 1 alongside Anthropic AS399358 & Statsig.
+# Example: EXTRA_BLOCK_V4=203.0.113.0/24,198.51.100.10/32
+EXTRA_BLOCK_V4=
+EXTRA_BLOCK_V6=
+
+# Optional fail-closed enforcement: if set to 1, terminate local Claude Desktop
+# and Claude CLI processes whenever PF verification fails during `arm`.
+# Default: 0 (removes armed marker and logs FAIL-CLOSED; if PF failed to load,
+# e.g. missing parent anchor, only FAIL_CLOSED_KILL=1 stops running Claude apps).
+FAIL_CLOSED_KILL=0
+
+# ------------------------------------------------------------------------------
+# Optional Verification Settings (used by `audit` and `test`)
+# ------------------------------------------------------------------------------
+
+# Mihomo / Clash selector group name dedicated to Claude (e.g. Claude).
+# Leave empty if you do not use a Mihomo-compatible controller API.
+CLAUDE_GROUP=
+
+# Comma-separated exact proxy node names permitted inside CLAUDE_GROUP.
+# When both CLAUDE_GROUP and ALLOWED_CLAUDE_NODES are set, `test` verifies that
+# CLAUDE_GROUP contains ONLY these nodes (fail-closed) before probing Anthropic.
+# Example: ALLOWED_CLAUDE_NODES=us-residential-anytls,us-residential-vless
+ALLOWED_CLAUDE_NODES=
+
+# Comma-separated datacenter / VPS egress IPs that must NEVER appear as Claude's
+# egress IP during `test`, and that must incur 0 pflog0 hits during live traffic.
+# Example: FORBIDDEN_EGRESS_IPS=198.51.100.10,203.0.113.20
+FORBIDDEN_EGRESS_IPS=
+
+# Comma-separated upstream proxy server IPs to assert 0 pflog0 misfires against
+# during Phase 3 of `test`. If left empty, `test` uses FORBIDDEN_EGRESS_IPS plus
+# active root outbound TCP peers observed during the test window.
+PROXY_SERVER_IPS=
+
+# Optional 2-letter ISO country code expected from `loc=` in Anthropic trace
+# (e.g. US, GB, JP). Leave empty to accept any non-forbidden residential exit.
+EXPECTED_CLAUDE_LOC=
+
+# Controls whether `test` contacts https://api.anthropic.com/cdn-cgi/trace:
+#   auto   - probe only when CLAUDE_GROUP + ALLOWED_CLAUDE_NODES are configured & verified
+#            (or when `--check-anthropic` is passed on the command line)
+#   always - always probe Anthropic trace after Phase 1 & Phase 2 PF checks pass
+#   never  - never contact Anthropic during `test`
+VERIFY_ANTHROPIC_TRACE=auto
+
+# Optional Mihomo / Clash controller endpoint:
+#   - Leave empty to auto-discover Clash Verge Rev or Clash Party unix sockets.
+#   - Or set an explicit unix socket path (/path/to/mihomo.sock) or loopback HTTP
+#     URL (http://127.0.0.1:9090 or http://127.0.0.1:9097).
+MIHOMO_API=
+
+# Optional bearer secret for MIHOMO_API. When using auto-discovered Clash Verge
+# unix socket, the secret is read automatically from Clash Verge's config.yaml.
+# Passed to helper probes via in-memory stdin pipe (never on argv or env).
+# /etc/claude-killswitch.conf is installed 0600 root:wheel and kept 0600 on upgrade.
+MIHOMO_SECRET=
+
+# URLs used in Phase 3 positive connectivity verification during `test`.
+# DIRECT_TEST_URL is probed concurrently (10x) to verify normal traffic under load.
+# Regional users (e.g. mainland China) may set DIRECT_TEST_URL=https://www.baidu.com
+PROXY_TEST_URL=https://1.1.1.1/cdn-cgi/trace
+DIRECT_TEST_URL=https://www.apple.com/library/test/success.html

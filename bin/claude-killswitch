@@ -381,9 +381,17 @@ anchor_tun_if() {
     fi
 }
 
+pf_is_enabled() {
+    local info
+    info="$("$PFCTL" -s info 2>/dev/null || true)"
+    /usr/bin/grep -q '^Status: Enabled' <<< "$info"
+}
+
 check_parent_attachment() {
     # Match only `anchor "com.apple/*"` at line start (never `scrub-anchor "com.apple/*"`)
-    "$PFCTL" -sr 2>/dev/null | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'
+    local rules
+    rules="$("$PFCTL" -sr 2>/dev/null || true)"
+    /usr/bin/grep -Eq '^anchor "com\.apple/\*"' <<< "$rules"
 }
 
 ensure_pflog0() {
@@ -428,7 +436,7 @@ count_live_rules() {
 
 verify_live_kernel_state() {
     # 1. PF must be enabled
-    "$PFCTL" -s info 2>/dev/null | /usr/bin/grep -q '^Status: Enabled' || return 1
+    pf_is_enabled || return 1
     # 2. Parent anchor "com.apple/*" must be attached in main ruleset
     check_parent_attachment || return 1
     # 3. Exact normalized kernel rules must match compiled anchor file AND contain zero pass rules
@@ -436,14 +444,14 @@ verify_live_kernel_state() {
     exp="$(expected_normalized_rules)"
     live="$(live_normalized_rules)"
     [[ -n "$exp" && "$exp" == "$live" ]] || return 1
-    if printf '%s\n' "$live" | /usr/bin/grep -q '^pass '; then
+    if /usr/bin/grep -q '^pass ' <<< "$live"; then
         return 1
     fi
     # 4. All 4 required tables must be present in the sub-anchor
     local tables tbl
     tables="$("$PFCTL" -a "$ANCHOR_NAME" -s Tables 2>/dev/null)" || return 1
     for tbl in local_v4 local_v6 anthropic_v4 anthropic_v6; do
-        printf '%s\n' "$tables" | /usr/bin/grep -qx "$tbl" || return 1
+        /usr/bin/grep -qx "$tbl" <<< "$tables" || return 1
     done
     # 5. Owned token must be valid & active
     [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || return 1
@@ -570,7 +578,7 @@ arm_locked() {
     if [[ "$rc" -eq 2 ]]; then
         fail_closed_action "pfctl -s References query failed"
         exit 1
-    elif [[ "$rc" -ne 0 ]] || ! "$PFCTL" -s info 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
+    elif [[ "$rc" -ne 0 ]] || ! pf_is_enabled; then
         local out tmp_tok
         if ! out="$("$PFCTL" -E 2>&1)"; then
             fail_closed_action "pfctl -E failed: $out"
@@ -1036,7 +1044,7 @@ else:
         local dns_list
         dns_list="$(/usr/sbin/networksetup -getdnsservers "$net_svc" 2>/dev/null | /usr/bin/tr '\n' ' ')"
         echo "Network Service ($net_svc / $phys_if) DNS: $dns_list"
-        if printf '%s' "$dns_list" | /usr/bin/grep -Eq '\b(1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4)\b'; then
+        if /usr/bin/grep -Eq '\b(1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4)\b' <<< "$dns_list"; then
             echo "  [WARN] Public DoH-capable DNS detected on $net_svc; browsers may auto-upgrade to DoH on TUN loss."
         fi
     else
@@ -1448,10 +1456,11 @@ finally:
     fi
 
     # --- Phase 3: Positive connectivity & zero-misfire verification ---
-    local nonce_host dns_ip tun_v4=""
-    tun_v4="$(/sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/awk '/inet /{print $2; exit}' || true)"
+    local nonce_host dns_ip tun_info="" tun_v4=""
+    tun_info="$(/sbin/ifconfig "$tun_if" 2>/dev/null || true)"
+    tun_v4="$(/usr/bin/awk '/inet /{print $2; exit}' <<< "$tun_info")"
     nonce_host="ks-verify-$(/bin/date '+%s')-$$.example.com"
-    if /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>'; then
+    if /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>' <<< "$tun_info"; then
         if [[ "$tun_v4" =~ ^198\.1[89]\. ]]; then
             dns_ip="$(/usr/bin/sudo -u "$test_user" /usr/bin/dscacheutil -q host -a name "$nonce_host" 2>/dev/null | /usr/bin/awk '/^ip_address:/{print $2; exit}' || true)"
             if [[ "$dns_ip" =~ ^198\.1[89]\. ]]; then

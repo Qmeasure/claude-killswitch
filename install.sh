@@ -265,7 +265,8 @@ fi
 /usr/bin/plutil -lint "${SCRIPT_DIR}/config/local.claude-killswitch.plist.tmpl" >/dev/null
 
 # Preflight: prevent accidentally taking a Mac offline when TUN is DOWN
-if ! /sbin/ifconfig "$RESOLVED_TUN_IF" 2>/dev/null | /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>'; then
+TUN_INFO="$(/sbin/ifconfig "$RESOLVED_TUN_IF" 2>/dev/null || true)"
+if ! /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>' <<< "$TUN_INFO"; then
     if [[ "$ALLOW_OFFLINE" -ne 1 ]]; then
         echo "ERROR: Interface $RESOLVED_TUN_IF is not currently UP,RUNNING." >&2
         echo "       Arming this whole-machine Kill Switch without an active root-owned TUN proxy" >&2

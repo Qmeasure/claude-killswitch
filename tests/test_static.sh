@@ -85,8 +85,8 @@ if "$KS_BIN" render-anchor --template "$TMPL" --config "$EXAMPLE_CONF" --output 
     pass_count="$(printf '%s\n' "$compiled" | /usr/bin/grep -c '^pass ' || true)"
     if [[ "$rules_count" -eq 19 && "$pass_count" -eq 0 ]] \
         && /usr/bin/grep -q '100.64.0.0/10' "$TMP/default.pf" \
-        && printf '%s\n' "$compiled" | /usr/bin/grep -q '^block .*user >= 1' \
-        && ! printf '%s\n' "$compiled" | /usr/bin/grep -q '^block .*user != 0'; then
+        && /usr/bin/grep -q '^block .*user >= 1' <<< "$compiled" \
+        && ! /usr/bin/grep -q '^block .*user != 0' <<< "$compiled"; then
         ok "Default anchor renders 19 pure-deny rules (0 pass, Tailnet enabled, user >= 1)"
     else
         bad "Default anchor unexpected rule counts/content (block=$rules_count pass=$pass_count)"
@@ -181,9 +181,9 @@ else
 fi
 
 # 4b. Parent anchor regex must match `anchor "com.apple/*"` and NOT `scrub-anchor "com.apple/*"`
-if printf 'scrub-anchor "com.apple/*"\n' | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'; then
+if /usr/bin/grep -Eq '^anchor "com\.apple/\*"' <<< 'scrub-anchor "com.apple/*"'; then
     bad "Parent anchor regex false-matched scrub-anchor"
-elif printf 'scrub-anchor "com.apple/*"\nanchor "com.apple/*"\n' | /usr/bin/grep -Eq '^anchor "com\.apple/\*"'; then
+elif /usr/bin/grep -Eq '^anchor "com\.apple/\*"' <<< $'scrub-anchor "com.apple/*"\nanchor "com.apple/*"'; then
     ok "Parent anchor regex matches anchor \"com.apple/*\" and ignores scrub-anchor"
 else
     bad "Parent anchor regex failed to match valid anchor line"
@@ -214,7 +214,9 @@ else
 fi
 
 echo "=== 5. Read-Only CLI, claude-gate & Example Artifact Checks ==="
-if "$KS_BIN" --help >/dev/null && "$KS_BIN" version | /usr/bin/grep -q '^claude-killswitch v'; then
+if "$KS_BIN" --help >/dev/null \
+    && ver_out="$("$KS_BIN" version)" \
+    && /usr/bin/grep -q '^claude-killswitch v' <<< "$ver_out"; then
     ok "claude-killswitch --help and version"
 else
     bad "claude-killswitch --help or version failed"
@@ -228,7 +230,7 @@ fi
 
 # Non-root audit exercises all 4 sections including embedded Python Mihomo/socket scripts
 if audit_out="$("$KS_BIN" audit 2>&1)" \
-    && printf '%s\n' "$audit_out" | /usr/bin/grep -q '=== 4\. System DNS & Resolver Check ==='; then
+    && /usr/bin/grep -q '=== 4\. System DNS & Resolver Check ===' <<< "$audit_out"; then
     ok "claude-killswitch audit completes all 4 sections without sudo"
 else
     bad "claude-killswitch audit failed or aborted early"

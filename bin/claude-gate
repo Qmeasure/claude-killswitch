@@ -55,7 +55,9 @@ is_ready() {
 
     tun_if="$(resolve_tun_if)" || return 1
     /usr/bin/grep -Fq "\"tun_if\":\"${tun_if}\"" "$ARMED_FILE" || return 1
-    /sbin/ifconfig "$tun_if" 2>/dev/null | /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>' || return 1
+    local tun_info
+    tun_info="$(/sbin/ifconfig "$tun_if" 2>/dev/null || true)"
+    /usr/bin/grep -Eq 'flags=.*<[^>]*UP[^>]*RUNNING[^>]*>' <<< "$tun_info" || return 1
     return 0
 }
 

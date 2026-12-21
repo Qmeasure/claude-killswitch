@@ -6,7 +6,7 @@
 set -euo pipefail
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 ANCHOR_NAME="com.apple/050.ClaudeKillSwitch"
 SUB_ANCHOR="${ANCHOR_NAME#*/}"
 # XNU pflog truncates subrulenam to 15 chars (PFLOG_RULESET_NAME_SIZE - 1).
@@ -21,6 +21,7 @@ LOCK_DIR="${RUN_DIR}/claude-killswitch.lock"
 TEST_LOCK_DIR="${RUN_DIR}/claude-killswitch-test.lock"
 TOKEN_FILE="${RUN_DIR}/claude-killswitch.token"
 ARMED_FILE="${RUN_DIR}/claude-killswitch.armed"
+STATS_FILE="${RUN_DIR}/claude-killswitch.stats"
 DISABLED_FILE="/var/db/claude-killswitch.disabled"
 LOG_DIR="/Library/Logs/claude-killswitch"
 DAEMON_LOG="${LOG_DIR}/daemon.log"
@@ -498,9 +499,45 @@ EOF
     /bin/chmod 644 "$tmp" && /bin/mv -f "$tmp" "$ARMED_FILE"
 }
 
+# World-readable status export for dashboards (root writes, any user reads).
+# Plain key=value header followed by raw `pfctl -vsr` output of the sub-anchor, so
+# readers can show per-rule hit counters without root. Never affects arming:
+# every caller ignores its exit status.
+write_stats() {
+    local verified="$1" reason="${2:-}" tmp tok rules pf=0 parent=0 token=0
+    pf_is_enabled && pf=1
+    check_parent_attachment && parent=1
+    if [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]]; then
+        tok="$(/usr/bin/tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+        token_status "$tok" && token=1
+    fi
+    reason="$(/usr/bin/tr '\n\r' '  ' <<< "$reason")"
+    rules="$("$PFCTL" -a "$ANCHOR_NAME" -vsr 2>/dev/null || true)"
+    umask 022
+    tmp="$(/usr/bin/mktemp "${RUN_DIR}/.claude-ks-stats.XXXXXX")" || return 1
+    if ! {
+        echo "# claude-killswitch stats v1"
+        echo "version=${VERSION}"
+        echo "updated_epoch=$(/bin/date '+%s')"
+        echo "verified=${verified}"
+        echo "reason=${reason% }"
+        echo "pf_enabled=${pf}"
+        echo "parent_attached=${parent}"
+        echo "token_held=${token}"
+        echo "tun_if=$(anchor_tun_if)"
+        echo "--- rules ---"
+        printf '%s\n' "$rules"
+    } > "$tmp"; then
+        /bin/rm -f "$tmp"
+        return 1
+    fi
+    /bin/chmod 644 "$tmp" && /bin/mv -f "$tmp" "$STATS_FILE"
+}
+
 fail_closed_action() {
     local reason="$1"
     /bin/rm -f "$ARMED_FILE"
+    write_stats 0 "$reason" || true
     log "FAIL-CLOSED: $reason" >&2
     if [[ "$CFG_FAIL_CLOSED_KILL" == "1" ]]; then
         log "FAIL-CLOSED: terminating Claude processes (FAIL_CLOSED_KILL=1)" >&2
@@ -527,6 +564,7 @@ arm_locked() {
     # Respect explicit administrative pause set by `off`
     if [[ -f "$DISABLED_FILE" ]]; then
         /bin/rm -f "$ARMED_FILE"
+        write_stats 0 "paused" || true
         return 0
     fi
 
@@ -555,8 +593,11 @@ arm_locked() {
             fail_closed_action "Failed to refresh $ARMED_FILE"
             exit 1
         }
+        write_stats 1 "" || true
         return 0
     fi
+
+    log "Kernel state not verified; loading anchor $ANCHOR_NAME"
 
     # Load ONLY our sub-anchor (zero impact on sibling Apple anchors)
     if ! "$PFCTL" -a "$ANCHOR_NAME" -f "$ANCHOR_FILE" >/dev/null 2>&1; then
@@ -622,6 +663,7 @@ arm_locked() {
         fail_closed_action "Failed to write $ARMED_FILE"
         exit 1
     }
+    write_stats 1 "" || true
     log "Armed $ANCHOR_NAME successfully (tun_if=$(anchor_tun_if))"
 }
 
@@ -711,6 +753,7 @@ cmd_off() {
     if [[ "$err" -ne 0 ]]; then
         die "Disarm incomplete; inspect PF state manually"
     fi
+    write_stats 0 "paused" || true
     log "Disarmed $ANCHOR_NAME (paused via $DISABLED_FILE; run 'sudo ${INSTALL_DIR}/claude-killswitch on' to re-enable)"
 }
 

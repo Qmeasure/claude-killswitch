@@ -57,6 +57,7 @@
 - **10 秒自愈 `LaunchDaemon` 看门狗**：开机自动武装，每 10 秒核验内核实时规则、表、父锚点与自有 PF 引用令牌（`pfctl -E` / `pfctl -X`，绝不调用 `pfctl -d`），并自动轮转 `daemon.log`。
 - **不关代理的零停机端到端验收（`test`）**：全程保持代理运行，用 `IP_BOUND_IF` 与 `/usr/bin/dig` 把探针强行绑到物理网卡发包，同时校验错误码、精确 PF 子规则计数递增与 `pflog0` 逐包归因。
 - **开机门禁包装器（`claude-gate`）**：拒绝在 root 武装标记过期或代理 TUN 未处于 `UP,RUNNING` 时拉起 Claude 桌面版或命令行。
+- **供监控面板读取的状态文件**：看门狗每轮都会写出 `/var/run/claude-killswitch.stats`（`0644`），包含内核核验结果和每条规则的拦截计数，不带特权的监控面板无需 `sudo` 即可可视化 Kill Switch。详见[供监控面板读取的状态文件](#供监控面板读取的状态文件)。
 
 ---
 
@@ -191,6 +192,30 @@ if (u == UID_MAX && op != PF_OP_EQ && op != PF_OP_NE) {
 | `4294967294`（`nobody` / `-2`） | 拦截 | 拦截 | 无符号比较仍满足 `>= 1` |
 
 规则 3–4 改用 `user >= 1` 后会跳过 `UID_MAX` 包，因此**规则 1 刻意不加任何 `user` 条件**，对 Anthropic AS399358 与 Statsig 网段做无条件硬拦截。完整原理与覆盖边界见 [`docs/architecture.md`](docs/architecture.md)。
+
+---
+
+## 供监控面板读取的状态文件
+
+读取 PF 的拦截计数通常需要 root（`/dev/pf`）。为了让本机不带特权的监控面板也能展示 Kill Switch 的运行情况，看门狗在每次 `arm`（每 10 秒）、进入 fail-closed 以及执行 `off` 时，都会原子地重写 `/var/run/claude-killswitch.stats`。该文件属主为 `root`，权限 `0644`（任何用户可读），不含任何密钥。
+
+```text
+# claude-killswitch stats v1
+version=1.1.0
+updated_epoch=1797830219
+verified=1              # 1 表示本轮内核状态与锚点文件一致
+reason=                 # fail-closed 的原因；执行 off 后为 "paused"
+pf_enabled=1
+parent_attached=1       # 主规则集里存在 anchor "com.apple/*"
+token_held=1            # 本工具自己的 PF 启用引用令牌仍有效
+tun_if=utun1024
+--- rules ---
+<pfctl -a com.apple/050.ClaudeKillSwitch -vsr 的原始输出>
+```
+
+`--- rules ---` 之后是未经改动的 `pfctl -vsr` 输出：每条 `block ...` 规则下面跟一行 `[ Evaluations: ... Packets: ... Bytes: ... States: ... ]` 计数。计数从锚点上次加载起累计，重新加载后清零。可按规则文本分组：`<anthropic_v4>`、`<anthropic_v6>` 或 `proto ipv6`（规则 1）、`fragment`（规则 2）、端口 `53` / `853`（规则 3）、`<local_v4>` / `<local_v6>`（规则 4 兜底）。规则 1 只要计到包，就说明有进程试图绕开 TUN 直连 Anthropic 或 Statsig，并已被丢弃。
+
+`/Library/Logs/claude-killswitch/daemon.log` 只记录状态变化（锚点加载、fail-closed、暂停），可以直接当作事件时间线。
 
 ---
 

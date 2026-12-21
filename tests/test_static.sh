@@ -172,7 +172,7 @@ else
     ok "Rejected symlinked config file"
 fi
 
-echo "=== 4. Unit Regression Tests (Empty Anchor Pipefail, Perm Regex, Parent Regex, Token String Compare) ==="
+echo "=== 4. Unit Regression Tests (Empty Anchor Pipefail, Perm Regex, Parent Regex, Token String Compare, Status Export) ==="
 # 4a. Regression test for empty-anchor grep exit 1 under `set -euo pipefail`
 if /bin/bash -c 'set -euo pipefail; rem="$(printf "" | /usr/bin/grep -cE "^(block|pass) " || true)"; [[ "${rem:-0}" -eq 0 ]]'; then
     ok "Empty-anchor rule count safely returns 0 under set -euo pipefail"
@@ -211,6 +211,54 @@ elif printf '  101  18446744073709551615\n' | /usr/bin/awk -v t="184467440737095
     ok "awk forced string token comparison preserves full 64-bit precision"
 else
     bad "awk forced string token comparison failed on exact match"
+fi
+
+# 4e. Status export is refreshed on every arm outcome (fast path, full load, fail-closed, pause, off)
+stats_calls="$(/usr/bin/grep -cE '^[[:space:]]+write_stats [01] ' "$KS_BIN" || true)"
+if [[ "$stats_calls" -eq 5 ]] && /usr/bin/grep -q '^STATS_FILE="${RUN_DIR}/claude-killswitch.stats"$' "$KS_BIN" \
+    && /usr/bin/grep -q '"\$STATS_FILE"' "${ROOT_DIR}/uninstall.sh"; then
+    ok "write_stats wired into all 5 arm/off outcomes and removed by uninstall.sh"
+else
+    bad "write_stats call sites unexpected (found $stats_calls, expected 5) or uninstall.sh misses STATS_FILE"
+fi
+
+# 4f. write_stats output format, permissions, and reason sanitization (stubbed pfctl, no root)
+/usr/bin/awk '/^write_stats\(\) \{/,/^}/' "$KS_BIN" > "$TMP/write_stats.fn"
+/bin/cat > "$TMP/fake_pfctl" <<'EOF'
+#!/bin/bash
+printf '%s\n' 'block drop out log quick on ! utun1024 inet from any to <anthropic_v4>' \
+    '  [ Evaluations: 10        Packets: 3         Bytes: 180         States: 0     ]'
+EOF
+/bin/chmod 755 "$TMP/fake_pfctl"
+if /bin/bash -c '
+    set -euo pipefail
+    VERSION="9.9.9"; RUN_DIR="$1"; STATS_FILE="$1/out.stats"; TOKEN_FILE="$1/missing.token"
+    PFCTL="$2"; ANCHOR_NAME="com.apple/050.ClaudeKillSwitch"
+    pf_is_enabled() { return 0; }
+    check_parent_attachment() { return 1; }
+    token_status() { return 0; }
+    anchor_tun_if() { echo utun1024; }
+    source "$3"
+    write_stats 0 "$(printf "line one\nline two")"
+    # bash 3.2 errexit ignores a failing [[ ]], so every assertion exits explicitly
+    f="$STATS_FILE"
+    [[ "$(/usr/bin/stat -f "%Lp" "$f")" == "644" ]] || exit 1
+    /usr/bin/grep -qx "# claude-killswitch stats v1" "$f" || exit 1
+    /usr/bin/grep -qx "version=9.9.9" "$f" || exit 1
+    /usr/bin/grep -qx "verified=0" "$f" || exit 1
+    /usr/bin/grep -qx "reason=line one line two" "$f" || exit 1
+    /usr/bin/grep -qx "pf_enabled=1" "$f" || exit 1
+    /usr/bin/grep -qx "parent_attached=0" "$f" || exit 1
+    /usr/bin/grep -qx "token_held=0" "$f" || exit 1
+    /usr/bin/grep -qx "tun_if=utun1024" "$f" || exit 1
+    /usr/bin/grep -qx -- "--- rules ---" "$f" || exit 1
+    /usr/bin/grep -q "Packets: 3 " "$f" || exit 1
+    /usr/bin/grep -qE "^updated_epoch=[0-9]+$" "$f" || exit 1
+    if /bin/ls "$1"/.claude-ks-stats.* >/dev/null 2>&1; then exit 1; fi
+' _ "$TMP" "$TMP/fake_pfctl" "$TMP/write_stats.fn"; then
+    ok "write_stats emits v1 key=value header + raw pfctl -vsr, mode 0644, single-line reason, no temp leftovers"
+else
+    bad "write_stats output format/permissions regression"
 fi
 
 echo "=== 5. Read-Only CLI, claude-gate & Example Artifact Checks ==="

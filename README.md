@@ -57,6 +57,7 @@ Proxy routing rules only protect you **while the proxy process and its TUN inter
 - **Self-healing 10-second `LaunchDaemon` watchdog**: Arms automatically at boot, continuously verifies live kernel rules/tables/tokens, rotates `daemon.log` automatically, and releases only its own PF reference token (`pfctl -X`) on `off` or uninstall.
 - **Zero-downtime verification (`test`)**: Proves every deny rule works **without stopping your proxy**, using `IP_BOUND_IF` / `/usr/bin/dig` probes bound to your physical NIC and verified packet-by-packet against `pflog0` (exact anchor, sub-rule index, protocol, and ephemeral source port).
 - **Boot-gate launcher (`claude-gate`)**: Optional wrapper that refuses to start Claude Desktop or Claude Code CLI unless the root-owned armed marker is fresh and the pinned TUN interface is `UP,RUNNING`.
+- **Read-only status export for dashboards**: Every watchdog cycle writes `/var/run/claude-killswitch.stats` (`0644`) with kernel verification results and per-rule PF hit counters, so a non-root monitor can visualize the kill switch without `sudo`. See [Status Export for Dashboards](#status-export-for-dashboards).
 
 ---
 
@@ -192,6 +193,30 @@ if (u == UID_MAX && op != PF_OP_EQ && op != PF_OP_NE) {
 | `4294967294` (`nobody` / `-2`) | Blocked | Blocked | Unsigned comparison still satisfies `>= 1` |
 
 **Explicit tradeoff**: Rules 3–4 skip `UID_MAX` packets, so **Rule 1 intentionally carries no `user` clause** and unconditionally drops all off-TUN traffic to Anthropic AS399358 and Statsig CIDRs—even for `root` and `UID_MAX`. See [`docs/architecture.md`](docs/architecture.md) for the complete technical analysis and scope boundaries.
+
+---
+
+## Status Export for Dashboards
+
+Reading PF hit counters normally requires root (`/dev/pf`). To let a local, unprivileged dashboard show what the kill switch is doing, the watchdog rewrites `/var/run/claude-killswitch.stats` atomically on every `arm` cycle (every 10 seconds), on fail-closed, and on `off`. The file is `root`-owned and world-readable (`0644`); it contains no secrets.
+
+```text
+# claude-killswitch stats v1
+version=1.1.0
+updated_epoch=1797830219
+verified=1              # 1 = live kernel state matched the anchor file this cycle
+reason=                 # fail-closed reason, or "paused" after `off`
+pf_enabled=1
+parent_attached=1       # anchor "com.apple/*" present in the main ruleset
+token_held=1            # our own PF enable reference token is active
+tun_if=utun1024
+--- rules ---
+<raw output of: pfctl -a com.apple/050.ClaudeKillSwitch -vsr>
+```
+
+Everything after `--- rules ---` is the unmodified `pfctl -vsr` output: each `block ...` line is followed by a `[ Evaluations: ... Packets: ... Bytes: ... States: ... ]` counter line. Counters are cumulative since the anchor was last loaded and reset when it is reloaded. Rules can be grouped by their text: `<anthropic_v4>`, `<anthropic_v6>` or `proto ipv6` (Rule 1), `fragment` (Rule 2), ports `53` / `853` (Rule 3), and `<local_v4>` / `<local_v6>` (Rule 4 catch-all). Any packet counted by Rule 1 means a process tried to reach Anthropic or Statsig off-TUN and was dropped.
+
+`/Library/Logs/claude-killswitch/daemon.log` records only state changes (anchor loads, fail-closed events, pauses), so it doubles as an event timeline.
 
 ---
 

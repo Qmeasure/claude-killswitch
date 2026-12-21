@@ -43,6 +43,7 @@ GATE_LINK="/usr/local/bin/claude-gate"
 LOG_DIR="/Library/Logs/claude-killswitch"
 TOKEN_FILE="/var/run/claude-killswitch.token"
 ARMED_FILE="/var/run/claude-killswitch.armed"
+STATS_FILE="/var/run/claude-killswitch.stats"
 DISABLED_FILE="/var/db/claude-killswitch.disabled"
 LOCK_DIR="/var/run/claude-killswitch.lock"
 TEST_LOCK_DIR="/var/run/claude-killswitch-test.lock"
@@ -96,7 +97,7 @@ if [[ -L "$GATE_LINK" && "$(/usr/bin/readlink "$GATE_LINK" 2>/dev/null || true)"
 fi
 
 /bin/rm -rf "$PLIST_DST" "$ANCHOR_DST" "$INSTALL_DIR" \
-    "$ARMED_FILE" "$TOKEN_FILE" "$DISABLED_FILE" "$LOCK_DIR" "$TEST_LOCK_DIR"
+    "$ARMED_FILE" "$STATS_FILE" "$TOKEN_FILE" "$DISABLED_FILE" "$LOCK_DIR" "$TEST_LOCK_DIR"
 
 if [[ "$PURGE" -eq 1 ]]; then
     /bin/rm -rf "$CONFIG_DST" "$LOG_DIR"

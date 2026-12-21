@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- World-readable status export `/var/run/claude-killswitch.stats` (`0644`, root-owned), rewritten atomically on every watchdog cycle, on fail-closed, and on `off`. It carries kernel verification flags (`verified`, `pf_enabled`, `parent_attached`, `token_held`), the pinned `tun_if`, the fail-closed reason, and raw `pfctl -vsr` per-rule hit counters so unprivileged dashboards can visualize the kill switch without `sudo`.
+- `daemon.log` now records when the watchdog reloads the anchor because live kernel state no longer matched (`Kernel state not verified; loading anchor ...`).
+
+### Changed
+- `uninstall.sh` removes the status export file.
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

@@ -531,13 +531,15 @@ write_stats() {
         /bin/rm -f "$tmp"
         return 1
     fi
-    /bin/chmod 644 "$tmp" && /bin/mv -f "$tmp" "$STATS_FILE"
+    if ! /bin/chmod 644 "$tmp" || ! /bin/mv -f "$tmp" "$STATS_FILE"; then
+        /bin/rm -f "$tmp"
+        return 1
+    fi
 }
 
 fail_closed_action() {
     local reason="$1"
     /bin/rm -f "$ARMED_FILE"
-    write_stats 0 "$reason" || true
     log "FAIL-CLOSED: $reason" >&2
     if [[ "$CFG_FAIL_CLOSED_KILL" == "1" ]]; then
         log "FAIL-CLOSED: terminating Claude processes (FAIL_CLOSED_KILL=1)" >&2
@@ -545,6 +547,7 @@ fail_closed_action() {
         /usr/bin/pkill -x "Claude Helper" 2>/dev/null || true
         /usr/bin/pkill -x "claude" 2>/dev/null || true
     fi
+    write_stats 0 "$reason" || true
 }
 
 resolve_network_service() {

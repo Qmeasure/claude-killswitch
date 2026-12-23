@@ -172,7 +172,7 @@ else
     ok "Rejected symlinked config file"
 fi
 
-echo "=== 4. Unit Regression Tests (Empty Anchor Pipefail, Perm Regex, Parent Regex, Token String Compare, Status Export) ==="
+echo "=== 4. Unit Regression Tests (Empty Anchor Pipefail, Perm Regex, Parent Regex, Token String Compare, Status Export, Table Reload) ==="
 # 4a. Regression test for empty-anchor grep exit 1 under `set -euo pipefail`
 if /bin/bash -c 'set -euo pipefail; rem="$(printf "" | /usr/bin/grep -cE "^(block|pass) " || true)"; [[ "${rem:-0}" -eq 0 ]]'; then
     ok "Empty-anchor rule count safely returns 0 under set -euo pipefail"
@@ -259,6 +259,71 @@ if /bin/bash -c '
     ok "write_stats emits v1 key=value header + raw pfctl -vsr, mode 0644, single-line reason, no temp leftovers"
 else
     bad "write_stats output format/permissions regression"
+fi
+
+# 4g. Changing only table contents (rule text unchanged) must trigger a reload, and unchanged tables must not.
+# Runs the real arm_locked against a fake pfctl whose "kernel" is a copy of the last loaded anchor file.
+/usr/bin/awk '/^case "\$\{1:-\}" in$/{exit} {print}' "$KS_BIN" > "$TMP/ks_lib.sh"
+/bin/cat > "$TMP/fake_pf_kernel" <<'EOF'
+#!/bin/bash
+# FAKE_PF_DIR/kernel.pf = anchor currently loaded; FAKE_PF_DIR/loads = one line per anchor load
+K="$FAKE_PF_DIR/kernel.pf"
+compiled() { [[ ! -f "$K" ]] || /sbin/pfctl -nvf "$K" 2>/dev/null; }
+case "$*" in
+    "-s info")       echo "Status: Enabled for 0 days 00:00:01" ;;
+    "-sr")           echo 'anchor "com.apple/*" all' ;;
+    "-s References") echo "  101  test  42" ;;
+    "-nf "*|"-nvf "*) exec /sbin/pfctl "$@" ;;
+    "-a "*" -f "*)   /bin/cp "$4" "$K"; echo load >> "$FAKE_PF_DIR/loads" ;;
+    "-a "*" -sr"|"-a "*" -vsr") compiled | /usr/bin/grep '^block ' ;;
+    "-a "*" -s Tables") compiled | /usr/bin/sed -n 's/^table <\([a-z0-9_]*\)>.*/\1/p' ;;
+    "-a "*" -T show")
+        # Real `pfctl -T show`: 3-space indent, one entry per line, kernel order (not file order)
+        compiled | /usr/bin/sed -n "s/^table <$4> .*{ \(.*\) }\$/\1/p" | /usr/bin/tr ' ' '\n' \
+            | /usr/bin/sort -r | /usr/bin/sed 's/^/   /' ;;
+    "-k "*) ;;
+    *) echo "fake pfctl: unexpected args: $*" >&2; exit 1 ;;
+esac
+EOF
+/bin/chmod 755 "$TMP/fake_pf_kernel"
+/bin/mkdir -p "$TMP/pf"
+printf 'TUN_IF=utun1024\nEXTRA_BLOCK_V4=203.0.113.0/24,198.51.100.42/32\n' > "$TMP/tbl_v4.conf"
+printf 'TUN_IF=utun1024\nEXTRA_BLOCK_V6=2001:db8:abcd::/48\n' > "$TMP/tbl_v6.conf"
+printf 'TUN_IF=utun1024\nALLOW_TAILNET=0\n' > "$TMP/tbl_local.conf"
+printf 'TUN_IF=utun1024\n' > "$TMP/tbl_base.conf"
+for v in base v4 v6 local; do
+    "$KS_BIN" render-anchor --template "$TMPL" --config "$TMP/tbl_${v}.conf" --output "$TMP/tbl_${v}.pf"
+done
+if FAKE_PF_DIR="$TMP/pf" /bin/bash -c '
+    set -euo pipefail
+    T="$1"
+    source "$T/ks_lib.sh"
+    PFCTL="$T/fake_pf_kernel"; RUN_DIR="$T/pf"; LOG_DIR="$T/pf"; DAEMON_LOG="$T/pf/daemon.log"
+    CONFIG_FILE="$T/pf/none.conf"; ANCHOR_FILE="$T/pf/anchor.pf"; DISABLED_FILE="$T/pf/disabled"
+    TOKEN_FILE="$T/pf/token"; ARMED_FILE="$T/pf/armed"; STATS_FILE="$T/pf/stats"
+    ensure_pflog0() { :; }
+    echo 42 > "$TOKEN_FILE"
+    loads() { /usr/bin/grep -c load "$T/pf/loads" || true; }
+    fail() { echo "    $*" >&2; exit 1; }
+    /bin/cp "$T/tbl_base.pf" "$ANCHOR_FILE"
+    base_rules="$(expected_normalized_rules)"
+    arm_locked >/dev/null
+    [[ "$(loads)" == 1 ]] || fail "initial arm: expected 1 load, got $(loads)"
+    n=1
+    for v in v4 v6 local base; do
+        /bin/cp "$T/tbl_${v}.pf" "$ANCHOR_FILE"
+        [[ "$(expected_normalized_rules)" == "$base_rules" ]] || fail "$v: fixture changed rule text"
+        arm_locked >/dev/null
+        n=$((n + 1))
+        [[ "$(loads)" == "$n" ]] || fail "$v: table-only change did not trigger a reload"
+        arm_locked >/dev/null
+        [[ "$(loads)" == "$n" ]] || fail "$v: unchanged tables triggered a spurious reload"
+        [[ -f "$ARMED_FILE" ]] || fail "$v: not armed after reload"
+    done
+' _ "$TMP"; then
+    ok "Table-only changes trigger exactly one reload; unchanged tables stay on the fast path"
+else
+    bad "Table-only change reload regression"
 fi
 
 echo "=== 5. Read-Only CLI, claude-gate & Example Artifact Checks ==="

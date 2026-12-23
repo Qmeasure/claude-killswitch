@@ -47,7 +47,7 @@ The compiled anchor evaluates 4 logical groups (19 expanded kernel rules):
    - `block drop out log quick on ! $tun_if inet from any to <anthropic_v4>`
    - `block drop out log quick on ! $tun_if inet6 from any to <anthropic_v6>`
    - `block drop out log quick on ! $tun_if inet proto 41`
-   - Covers Anthropic AS399358 (`160.79.104.0/21`, `153.61.224.0/22`, `2607:6bc0::/32`), Statsig (`34.128.128.0/24`), any user-configured `EXTRA_BLOCK_V4`/`EXTRA_BLOCK_V6`, and IPv6-in-IPv4 (6to4) encapsulation.
+   - Covers Anthropic-owned ranges (`160.79.104.0/21`, `153.61.208.0/20`, `153.61.224.0/22`, `2607:6bc0::/32`), Statsig (`34.128.128.0/24`), any user-configured `EXTRA_BLOCK_V4`/`EXTRA_BLOCK_V6`, and IPv6-in-IPv4 (6to4) encapsulation.
    - Note on IPv6 prefix length: Anthropic AS399358 announces multiple `/48` sub-prefixes under `2607:6bc0::/32` (such as `2607:6bc0:11::/48`); blocking the full `/32` prevents silent leaks on newer prefixes.
 2. **Off-TUN IP fragment deny**:
    - XNU's `pf_test_fragment()` skips Layer-4 port checks on unreassembled fragments. Blocking off-TUN non-loopback TCP/UDP fragments prevents port-53/853 bypass via fragmentation.

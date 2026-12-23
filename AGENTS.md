@@ -34,6 +34,7 @@
 4. **XNU `pflog` 15-character truncation**: `pflog0` truncates sub-anchor names to 15 chars (`050.ClaudeKillS`). `SUB_ANCHOR_LOG_PREFIX` is derived from `ANCHOR_NAME` (`${SUB_ANCHOR:0:15}`); keep `ANCHOR_NAME` and `pflog0` pattern logic in sync.
 5. **Root-owned paths & secret hygiene**: Runtime binaries live under `/Library/PrivilegedHelperTools/claude-killswitch/` (never trust user-owned `/usr/local` on Intel Homebrew Macs). `/etc/claude-killswitch.conf` is `0600 root:wheel`, never sourced, rejects duplicate keys, passes `MIHOMO_SECRET` only via `stdin` pipe, and verifies `lstat` ownership/mode on unix sockets before connecting.
 6. **Public repository hygiene**: This is a public open-source project. Never commit personal usernames, hostnames, private IPs, ports, credentials, or machine-specific paths.
+7. **Rule text does not reveal table contents**: `pfctl -sr` prints only `<table>` names, so `verify_live_kernel_state` must also compare table entries (`pfctl -nvf` vs `pfctl -T show`). `-T show` indents each entry with 3 spaces, lists them in kernel order, and prints single hosts without `/32` or `/128` (as `-nvf` does); strip whitespace and sort before comparing. A format mismatch here makes the watchdog fail closed every 10 seconds.
 
 ## How to Make Changes Safely
 

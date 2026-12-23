@@ -28,7 +28,7 @@ DAEMON_LOG="${LOG_DIR}/daemon.log"
 PFCTL="/sbin/pfctl"
 
 # Single source of truth for default Anthropic AS399358 + Statsig CIDRs
-DEFAULT_ANTHROPIC_V4="160.79.104.0/21,153.61.224.0/22,34.128.128.0/24"
+DEFAULT_ANTHROPIC_V4="160.79.104.0/21,153.61.208.0/20,153.61.224.0/22,34.128.128.0/24"
 DEFAULT_ANTHROPIC_V6="2607:6bc0::/32"
 
 # Default configuration values (overridden strictly by CONFIG_FILE)
@@ -435,6 +435,18 @@ count_live_rules() {
     printf '%s\n' "${cnt:-0}"
 }
 
+# Entries of table $1 from `pfctl -nvf` output on stdin, one per line, sorted.
+# pfctl prints them as: table <name> const { a b c }
+compiled_table_entries() {
+    /usr/bin/sed -n "s/^table <$1> .*{ \(.*\) }\$/\1/p" | /usr/bin/tr ' ' '\n' | LC_ALL=C /usr/bin/sort -u
+}
+
+# Entries of table $1 loaded in the kernel, one per line, sorted.
+# `pfctl -T show` indents each entry and lists them in kernel order, not file order.
+live_table_entries() {
+    "$PFCTL" -a "$ANCHOR_NAME" -t "$1" -T show 2>/dev/null | /usr/bin/tr -d ' \t' | LC_ALL=C /usr/bin/sort -u
+}
+
 verify_live_kernel_state() {
     # 1. PF must be enabled
     pf_is_enabled || return 1
@@ -448,11 +460,16 @@ verify_live_kernel_state() {
     if /usr/bin/grep -q '^pass ' <<< "$live"; then
         return 1
     fi
-    # 4. All 4 required tables must be present in the sub-anchor
-    local tables tbl
+    # 4. All 4 required tables must be present and hold exactly the compiled entries
+    #    (rule text only names the tables, so step 3 cannot see a changed CIDR)
+    local tables tbl compiled want have
+    compiled="$("$PFCTL" -nvf "$ANCHOR_FILE" 2>/dev/null)" || return 1
     tables="$("$PFCTL" -a "$ANCHOR_NAME" -s Tables 2>/dev/null)" || return 1
     for tbl in local_v4 local_v6 anthropic_v4 anthropic_v6; do
         /usr/bin/grep -qx "$tbl" <<< "$tables" || return 1
+        want="$(compiled_table_entries "$tbl" <<< "$compiled")" || return 1
+        have="$(live_table_entries "$tbl")" || return 1
+        [[ -n "$want" && "$want" == "$have" ]] || return 1
     done
     # 5. Owned token must be valid & active
     [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || return 1

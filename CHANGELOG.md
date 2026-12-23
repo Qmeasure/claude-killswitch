@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Rule 1 now also blocks `153.61.208.0/20`, part of the `153.61.0.0/16` allocation registered to Anthropic.
+
+### Fixed
+- `verify_live_kernel_state` now compares the contents of all 4 PF tables with the compiled anchor, not just their names. Previously a change that touched only table entries (`EXTRA_BLOCK_V4`, `EXTRA_BLOCK_V6`, `ALLOW_TAILNET`, or new default CIDRs) left the rule text identical, so `reload` and the watchdog reported the kill switch as armed without loading the new entries.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

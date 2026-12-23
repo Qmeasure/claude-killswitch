@@ -51,7 +51,7 @@
 - **不修改 `/etc/pf.conf`**：仅把规则加载到苹果默认通配锚点 `anchor "com.apple/*"` 下的独立子锚点 `com.apple/050.ClaudeKillSwitch`，不影响 AirDrop、系统应用防火墙等其他系统规则。
 - **纯拒绝、零状态表**：不含任何 `pass` 规则，不产生可跨网卡漂移的 floating state，TUN 一消失立刻断流。
 - **采用 `user >= 1` 规避 XNU `UID_MAX` 误杀代理内核**：新版 macOS 上常见教程的 `user != 0` 会命中 XNU 未归属套接字哨兵值 `UID_MAX = 2147483647`，导致 `root` 代理内核间歇出现 `connection refused` 和 `broken pipe`；改为 `user >= 1` 后既拦住所有真实非 `root` 进程，又零误伤代理内核（详见下方原理）。
-- **规则 1 无条件封死 Anthropic 与 Statsig**：不附带 `user` 条件，哪怕发包方是 `root` 或 `UID_MAX`，在非代理 TUN 接口发往 Anthropic AS399358（`160.79.104.0/21`、`153.61.224.0/22`、`2607:6bc0::/32`）、Statsig（`34.128.128.0/24`）或 6to4（`proto 41`）的流量一律静默丢弃。
+- **规则 1 无条件封死 Anthropic 与 Statsig**：不附带 `user` 条件，哪怕发包方是 `root` 或 `UID_MAX`，在非代理 TUN 接口发往 Anthropic 自有网段（`160.79.104.0/21`、`153.61.208.0/20`、`153.61.224.0/22`、`2607:6bc0::/32`）、Statsig（`34.128.128.0/24`）或 6to4（`proto 41`）的流量一律静默丢弃。
 - **全协议防泄露**：覆盖 DNS（TCP/UDP 53，含局域网路由器 `:53` 和 Tailscale `100.100.100.100:53`）、DoT（853）、DoH（TCP 443）、QUIC（UDP 443）、IPv6 与未重组 IP 分片包。
 - **Root 专属安装目录与自动防断网回滚**：可执行文件固定安装在 `/Library/PrivilegedHelperTools/claude-killswitch/`（Apple Silicon 与 Intel Homebrew Mac 上均为严格 `root:wheel` 所有），安装前校验父目录权限链，武装后若连通性异常会自动执行 `off` 回滚，防止误配把整台 Mac 锁断网。
 - **10 秒自愈 `LaunchDaemon` 看门狗**：开机自动武装，每 10 秒核验内核实时规则、表、父锚点与自有 PF 引用令牌（`pfctl -E` / `pfctl -X`，绝不调用 `pfctl -d`），并自动轮转 `daemon.log`。
